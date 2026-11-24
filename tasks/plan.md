@@ -51,56 +51,56 @@ M2 is the critical path: it builds `internal/source`, `internal/fetch`, `interna
 
 ## Task List
 
-Ordered index of GitHub Issues. Links added when issues are created (Phase 3).
+Ordered index of GitHub Issues, one issue per task.
 
 ### Phase 1: Foundation (M0)
-- [ ] Task 1: M0 — repository scaffold, CI, lint gate, LICENSE, README → issue TBD
+- [ ] Task 1: M0 — repository scaffold, CI, lint gate, LICENSE, README → [#1](https://github.com/jakehildreth/unpx/issues/1)
 
 ### Checkpoint: Foundation
 - [ ] `go test -race ./...` and `golangci-lint run` green on Linux/macOS/Windows runners with one real test
 - [ ] Review with Jake before proceeding
 
 ### Phase 2: Core model (M1)
-- [ ] Task 2: M1a — vendor upstream sources at `57217cf` with PIN file and attribution → issue TBD
-- [ ] Task 3: M1b — agent table generator + embedded output → issue TBD
-- [ ] Task 4: M1c — unpx lock read/write/atomic-write/lockfile + converters → issue TBD
-- [ ] Task 5: M1d — upstream lock readers (global v3, project v1/v2) against fixtures → issue TBD
+- [ ] Task 2: M1a — vendor upstream sources at `57217cf` with PIN file and attribution → [#2](https://github.com/jakehildreth/unpx/issues/2)
+- [ ] Task 3: M1b — agent table generator + embedded output → [#3](https://github.com/jakehildreth/unpx/issues/3)
+- [ ] Task 4: M1c — unpx lock read/write/atomic-write/lockfile + converters → [#4](https://github.com/jakehildreth/unpx/issues/4)
+- [ ] Task 5: M1d — upstream lock readers (global v3, project v1/v2) against fixtures → [#5](https://github.com/jakehildreth/unpx/issues/5)
 
 ### Checkpoint: Core model
 - [ ] Every agent's paths tested for both scopes; lock round trips; lockfile contention test; converter paths; uplock fixtures pass
 - [ ] Review with Jake before proceeding
 
 ### Phase 3: `add` (M2)
-- [ ] Task 6: M2a — source parser at parity with `source-parser.ts` → issue TBD
-- [ ] Task 7: M2b — HTTP fetchers (GitHub archive, well-known, download) with path-safe extraction → issue TBD
-- [ ] Task 8: M2c — link modes (junction / relative symlink / copy / link) + dot-folder skip → issue TBD
-- [ ] Task 9: M2d — Huh pickers + `-y`/flag bypass + ownership check with stray detection → issue TBD
-- [ ] Task 10: M2e — wire `add` end to end (stage→rename→links→lock last), flag rulings, `docs/parity.md` created → issue TBD
+- [ ] Task 6: M2a — source parser at parity with `source-parser.ts` → [#6](https://github.com/jakehildreth/unpx/issues/6)
+- [ ] Task 7: M2b — HTTP fetchers (GitHub archive, well-known, download) with path-safe extraction → [#7](https://github.com/jakehildreth/unpx/issues/7)
+- [ ] Task 8: M2c — link modes (junction / relative symlink / copy / link) + dot-folder skip → [#8](https://github.com/jakehildreth/unpx/issues/8)
+- [ ] Task 9: M2d — Huh pickers + `-y`/flag bypass + ownership check with stray detection → [#9](https://github.com/jakehildreth/unpx/issues/9)
+- [ ] Task 10: M2e — wire `add` end to end (stage→rename→links→lock last), flag rulings, `docs/parity.md` created → [#10](https://github.com/jakehildreth/unpx/issues/10)
 
 ### Checkpoint: add
 - [ ] Every `add` flag in parity.md as implemented or excluded-with-reason; a test per implemented flag
 - [ ] Review with Jake before proceeding
 
 ### Phase 4: Remaining commands (M3–M6)
-- [ ] Task 11: M3 — `remove` / `list` / `init` → issue TBD
-- [ ] Task 12: M4 — `update` / `check` incl. Windows junction repair test → issue TBD
-- [ ] Task 13: M5 — `find` (fake HTTP server) / `use` → issue TBD
-- [ ] Task 14: M6 — `import` → issue TBD
+- [ ] Task 11: M3 — `remove` / `list` / `init` → [#11](https://github.com/jakehildreth/unpx/issues/11)
+- [ ] Task 12: M4 — `update` / `check` incl. Windows junction repair test → [#12](https://github.com/jakehildreth/unpx/issues/12)
+- [ ] Task 13: M5 — `find` (fake HTTP server) / `use` → [#13](https://github.com/jakehildreth/unpx/issues/13)
+- [ ] Task 14: M6 — `import` → [#14](https://github.com/jakehildreth/unpx/issues/14)
 
 ### Checkpoint: Commands complete
 - [ ] Parity table complete for all in-scope commands
 - [ ] Review with Jake before proceeding
 
 ### Phase 5: Ship (M7)
-- [ ] Task 15: M7a — release workflow, six targets, CalVer tags, checksums, attestations → issue TBD
-- [ ] Task 16: M7b — install.sh / install.ps1 with SHA-256 verification + README attestation docs → issue TBD
-- [ ] Task 17: M7c — version check (HEAD releases/latest, 1s timeout, CalVer compare, env var) → issue TBD
+- [ ] Task 15: M7a — release workflow, six targets, CalVer tags, checksums, attestations → [#15](https://github.com/jakehildreth/unpx/issues/15)
+- [ ] Task 16: M7b — install.sh / install.ps1 with SHA-256 verification + README attestation docs → [#16](https://github.com/jakehildreth/unpx/issues/16)
+- [ ] Task 17: M7c — version check (HEAD releases/latest, 1s timeout, CalVer compare, env var) → [#17](https://github.com/jakehildreth/unpx/issues/17)
 
 ### Checkpoint: Releasable
 - [ ] Tagged release produces 6 attested binaries; install scripts verified on clean machines per OS family
 
 ### Phase 6: Upstream watch (M8)
-- [ ] Task 18: M8 — scheduled diff job + regeneration PR → issue TBD
+- [ ] Task 18: M8 — daily upstream diff job + regeneration PR → [#18](https://github.com/jakehildreth/unpx/issues/18)
 
 ### Checkpoint: Complete
 - [ ] All spec Success Criteria met
