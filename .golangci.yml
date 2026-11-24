@@ -1,0 +1,10 @@
+version: "2"
+
+linters:
+  enable:
+    - gofumpt
+    - revive
+
+formatters:
+  enable:
+    - gofumpt
