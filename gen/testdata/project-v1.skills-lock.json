@@ -1,0 +1,18 @@
+{
+  "version": 1,
+  "skills": {
+    "pdf": {
+      "source": "vercel-labs/skills",
+      "sourceUrl": "https://github.com/vercel-labs/skills",
+      "sourceType": "github",
+      "ref": "main",
+      "skillPath": "skills/pdf/SKILL.md",
+      "computedHash": "legacy-locale-dependent-hash-value"
+    },
+    "local-tool": {
+      "source": "./tools/local-tool",
+      "sourceType": "local",
+      "computedHash": "another-legacy-hash"
+    }
+  }
+}

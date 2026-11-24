@@ -1,0 +1,32 @@
+{
+  "version": 2,
+  "skills": {
+    "pdf": {
+      "source": "vercel-labs/skills",
+      "sourceUrl": "https://github.com/vercel-labs/skills",
+      "sourceType": "github",
+      "ref": "main",
+      "commit": "57217cf0000000000000000000000000000000",
+      "skillPath": "skills/pdf/SKILL.md",
+      "computedHash": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "react-best-practices": {
+      "source": "vercel-labs/agent-skills",
+      "sourceType": "github",
+      "skillPath": "skills/react-best-practices/SKILL.md",
+      "computedHash": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "installMode": "copy"
+    },
+    "migrated-empty-hash": {
+      "source": "some-org/some-repo",
+      "sourceType": "github",
+      "computedHash": ""
+    },
+    "with-future-field": {
+      "source": "some-org/another-repo",
+      "sourceType": "github",
+      "computedHash": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "wellKnownDigest": "sha256:deadbeef"
+    }
+  }
+}
