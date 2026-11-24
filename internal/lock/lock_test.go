@@ -1,0 +1,183 @@
+package lock
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// writeJSON is a test helper that writes v as JSON to path, creating parents.
+func writeJSON(t *testing.T, path string, v any) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestGlobalLockPathXDG verifies the global lock resolves under
+// XDG_STATE_HOME when set, else ~/.agents, per the spec.
+func TestGlobalLockPathXDG(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", "/tmp/xdg-test")
+	got, err := GlobalLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "/tmp/xdg-test/unpx/.unpx-lock.json"; got != want {
+		t.Errorf("GlobalLockPath() = %q, want %q", got, want)
+	}
+}
+
+// TestGlobalLockPathHomeFallback verifies the fallback to ~/.agents when
+// XDG_STATE_HOME is unset.
+func TestGlobalLockPathHomeFallback(t *testing.T) {
+	t.Setenv("XDG_STATE_HOME", "")
+	_ = os.Unsetenv("XDG_STATE_HOME")
+	got, err := GlobalLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	home, _ := os.UserHomeDir()
+	want := filepath.Join(home, ".agents", ".unpx-lock.json")
+	if got != want {
+		t.Errorf("GlobalLockPath() = %q, want %q", got, want)
+	}
+}
+
+// TestRoundTrip verifies a lock written then read yields an identical struct.
+func TestRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unpx-lock.json")
+	in := &File{
+		Version: 1,
+		Skills: map[string]Entry{
+			"beta":  {Source: "b/repo", SourceType: "github", ComputedHash: "h2", Mode: ModeCopy, Agents: []string{"codex"}},
+			"alpha": {Source: "a/repo", SourceType: "github", ComputedHash: "h1", Mode: ModeSymlink, Agents: []string{"claude-code"}},
+		},
+	}
+	if err := Write(path, in); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	out, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if out.Version != in.Version || len(out.Skills) != len(in.Skills) {
+		t.Fatalf("round trip mismatch: %+v", out)
+	}
+	for name, e := range in.Skills {
+		got, ok := out.Skills[name]
+		if !ok {
+			t.Fatalf("skill %q missing after round trip", name)
+		}
+		if got.Source != e.Source || got.Mode != e.Mode || got.ComputedHash != e.ComputedHash {
+			t.Errorf("skill %q changed: %+v", name, got)
+		}
+	}
+}
+
+// TestSortedKeysOnWrite verifies keys serialize in sorted order so committed
+// project locks produce minimal diffs.
+func TestSortedKeysOnWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unpx-lock.json")
+	in := &File{Version: 1, Skills: map[string]Entry{
+		"zeta": {Source: "z/r", SourceType: "github"},
+		"mid":  {Source: "m/r", SourceType: "github"},
+		"alph": {Source: "a/r", SourceType: "github"},
+	}}
+	if err := Write(path, in); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ia := strings.Index(string(data), `"alph"`)
+	im := strings.Index(string(data), `"mid"`)
+	iz := strings.Index(string(data), `"zeta"`)
+	if ia < 0 || ia >= im || im >= iz {
+		t.Errorf("keys not sorted in output: alph=%d mid=%d zeta=%d\n%s", ia, im, iz, data)
+	}
+}
+
+// TestUnknownFieldsIgnored verifies forward compatibility: fields unpx does
+// not know are ignored on read rather than failing.
+func TestUnknownFieldsIgnored(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unpx-lock.json")
+	writeJSON(t, path, map[string]any{
+		"version": 1,
+		"skills": map[string]any{
+			"s": map[string]any{
+				"source":       "o/r",
+				"sourceType":   "github",
+				"futureField":  map[string]any{"nested": true},
+				"anotherField": 42,
+			},
+		},
+		"topLevelFuture": []string{"x"},
+	})
+	f, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read with unknown fields: %v", err)
+	}
+	if f.Skills["s"].Source != "o/r" {
+		t.Errorf("known field lost: %+v", f.Skills["s"])
+	}
+}
+
+// TestUnknownVersionErrors verifies an unknown newer schema version is a hard
+// error, never a silent wipe (the spec's migration policy).
+func TestUnknownVersionErrors(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unpx-lock.json")
+	writeJSON(t, path, map[string]any{"version": 99, "skills": map[string]any{}})
+	_, err := Read(path)
+	if err == nil {
+		t.Fatal("Read of version 99 must fail")
+	}
+	if !strings.Contains(err.Error(), "version") {
+		t.Errorf("error should name the version: %v", err)
+	}
+	// The file must be untouched.
+	if _, serr := os.Stat(path); serr != nil {
+		t.Errorf("lock file must not be wiped: %v", serr)
+	}
+}
+
+// TestContention verifies a second holder of the same lockfile gets the
+// specified "another unpx process is running" behavior rather than blocking.
+func TestContention(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unpx-lock.json")
+
+	release, err := Acquire(path)
+	if err != nil {
+		t.Fatalf("first Acquire: %v", err)
+	}
+	defer release()
+
+	_, err = Acquire(path)
+	if err == nil {
+		t.Fatal("second Acquire must fail while first is held")
+	}
+	if !strings.Contains(err.Error(), "another unpx process") {
+		t.Errorf("contention error should match spec wording, got: %v", err)
+	}
+
+	release()
+	release2, err := Acquire(path)
+	if err != nil {
+		t.Fatalf("Acquire after release: %v", err)
+	}
+	release2()
+}
