@@ -26,12 +26,13 @@ func writeJSON(t *testing.T, path string, v any) {
 // TestGlobalLockPathXDG verifies the global lock resolves under
 // XDG_STATE_HOME when set, else ~/.agents, per the spec.
 func TestGlobalLockPathXDG(t *testing.T) {
-	t.Setenv("XDG_STATE_HOME", "/tmp/xdg-test")
+	xdg := filepath.Join(string(filepath.Separator), "tmp", "xdg-test")
+	t.Setenv("XDG_STATE_HOME", xdg)
 	got, err := GlobalLockPath()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "/tmp/xdg-test/unpx/.unpx-lock.json"; got != want {
+	if want := filepath.Join(xdg, "unpx", ".unpx-lock.json"); got != want {
 		t.Errorf("GlobalLockPath() = %q, want %q", got, want)
 	}
 }

@@ -6,25 +6,12 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"syscall"
-	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
 
 // errHeld is returned when another process holds the lockfile.
 var errHeld = errors.New("another unpx process is running (lock file held)")
-
-var (
-	modkernel32      = windows.NewLazySystemDLL("kernel32.dll")
-	procLockFileEx   = modkernel32.NewProc("LockFileEx")
-	procUnlockFileEx = modkernel32.NewProc("UnlockFileEx")
-)
-
-const (
-	lockfileExclusiveLock   = 0x2
-	lockfileFailImmediately = 0x1
-)
 
 // Acquire takes the lockfile for path (path + ".lock") with a non-blocking
 // LockFileEx and returns a release function (SPEC.md, Concurrency).
@@ -34,22 +21,23 @@ func Acquire(path string) (func(), error) {
 	if err != nil {
 		return nil, fmt.Errorf("open lockfile: %w", err)
 	}
-	var ol syscall.Overlapped
-	r1, _, e := procLockFileEx.Call(
-		f.Fd(),
-		lockfileExclusiveLock|lockfileFailImmediately,
+	var ol windows.Overlapped
+	err = windows.LockFileEx(
+		windows.Handle(f.Fd()),
+		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
+		0,
 		1, 0, // lock 1 byte
-		uintptr(unsafe.Pointer(&ol)),
+		&ol,
 	)
-	if r1 == 0 {
+	if err != nil {
 		_ = f.Close()
-		if errors.Is(e, windows.ERROR_LOCK_VIOLATION) || errors.Is(e, windows.ERROR_IO_PENDING) {
+		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_IO_PENDING) {
 			return nil, errHeld
 		}
-		return nil, fmt.Errorf("LockFileEx: %w", e)
+		return nil, fmt.Errorf("LockFileEx: %w", err)
 	}
 	return func() {
-		_, _, _ = procUnlockFileEx.Call(f.Fd(), 0, 1, 0, uintptr(unsafe.Pointer(&ol)))
+		_ = windows.UnlockFileEx(windows.Handle(f.Fd()), 0, 1, 0, &ol)
 		_ = f.Close()
 	}, nil
 }
