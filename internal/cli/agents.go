@@ -1,4 +1,4 @@
-// agents.go resolves which agents receive links for an install: explicit
+// Package cli — agents.go resolves which agents receive links for an install: explicit
 // -a/--agent flags win; --all means every agent in the table; otherwise the
 // interactive picker lists detected agents (SPEC.md, Decision 11). Agent
 // paths come from the embedded table (internal/agents).
@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
 	"unpx/internal/agents"
 	"unpx/internal/prompt"
 )

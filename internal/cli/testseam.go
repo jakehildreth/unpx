@@ -1,4 +1,4 @@
-// testseam.go holds seams the tests use to redirect the fetch package's
+// Package cli — testseam.go holds seams the tests use to redirect the fetch package's
 // HTTP traffic to a fake server.
 package cli
 
@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-
 	"unpx/internal/fetch"
 )
 

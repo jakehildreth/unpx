@@ -42,7 +42,7 @@ var errSubagent = errors.New("--subagent is not supported (excluded; see docs/pa
 // returns the process exit code. out/errOut receive user-facing output.
 func Main(argv []string, out, errOut io.Writer) int {
 	if len(argv) == 0 {
-		fmt.Fprintln(errOut, "missing command: usage is unpx skills <command>")
+		_, _ = fmt.Fprintln(errOut, "missing command: usage is unpx skills <command>")
 		return ExitUsage
 	}
 
@@ -53,17 +53,17 @@ func Main(argv []string, out, errOut io.Writer) int {
 
 	switch cmd {
 	case "--help", "-h", "help":
-		fmt.Fprint(out, skillsHelp)
+		_, _ = fmt.Fprint(out, skillsHelp)
 		return ExitOK
 	case "--version", "-v", "version":
 		// cmd/unpx prints the version for the top-level form; here the
 		// subcommand form mirrors it.
-		fmt.Fprintln(out, versionString())
+		_, _ = fmt.Fprintln(out, versionString())
 		return ExitOK
 	case "add":
 		return runAdd(argv[1:], out, errOut)
 	default:
-		fmt.Fprintf(errOut, "unknown command %q: usage is unpx skills <command>\n", cmd)
+		_, _ = fmt.Fprintf(errOut, "unknown command %q: usage is unpx skills <command>\n", cmd)
 		return ExitUsage
 	}
 }

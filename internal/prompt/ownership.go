@@ -32,9 +32,9 @@ type Ownership struct {
 	Confirm func(message string, initial bool) (bool, error)
 }
 
-// Check validates that writing target for skill name is allowed. Nil when
-// allowed; ErrOwnershipRefused (or a prompt error) otherwise.
-func (o *Ownership) Check(target string, _ string) error {
+// Check validates that writing target is allowed. Nil when allowed;
+// ErrOwnershipRefused (or a prompt error) otherwise.
+func (o *Ownership) Check(target string) error {
 	if _, err := os.Lstat(target); err != nil {
 		return nil // does not exist: nothing to own
 	}

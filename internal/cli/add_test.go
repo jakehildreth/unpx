@@ -33,12 +33,14 @@ func TestParseAddArgs(t *testing.T) {
 		check   func(t *testing.T, o *addOptions)
 		wantErr string
 	}{
-		{name: "source positional", argv: []string{"owner/repo"},
+		{
+			name: "source positional", argv: []string{"owner/repo"},
 			check: func(t *testing.T, o *addOptions) {
 				if o.source != "owner/repo" {
 					t.Errorf("source = %q", o.source)
 				}
-			}},
+			},
+		},
 		{name: "global short", argv: []string{"-g", "x"}, check: func(t *testing.T, o *addOptions) {
 			if !o.global {
 				t.Error("global not set")
@@ -84,24 +86,30 @@ func TestParseAddArgs(t *testing.T) {
 				t.Error("fullDepth not set")
 			}
 		}},
-		{name: "agent repeated", argv: []string{"-a", "claude-code", "--agent", "codex", "x"},
+		{
+			name: "agent repeated", argv: []string{"-a", "claude-code", "--agent", "codex", "x"},
 			check: func(t *testing.T, o *addOptions) {
 				if len(o.agents) != 2 || o.agents[0] != "claude-code" || o.agents[1] != "codex" {
 					t.Errorf("agents = %v", o.agents)
 				}
-			}},
-		{name: "agent csv", argv: []string{"-a", "claude-code,codex", "x"},
+			},
+		},
+		{
+			name: "agent csv", argv: []string{"-a", "claude-code,codex", "x"},
 			check: func(t *testing.T, o *addOptions) {
 				if len(o.agents) != 2 {
 					t.Errorf("agents = %v", o.agents)
 				}
-			}},
-		{name: "agent equals", argv: []string{"--agent=codex", "x"},
+			},
+		},
+		{
+			name: "agent equals", argv: []string{"--agent=codex", "x"},
 			check: func(t *testing.T, o *addOptions) {
 				if len(o.agents) != 1 || o.agents[0] != "codex" {
 					t.Errorf("agents = %v", o.agents)
 				}
-			}},
+			},
+		},
 		{name: "skill flag", argv: []string{"-s", "pdf", "x"}, check: func(t *testing.T, o *addOptions) {
 			if len(o.skills) != 1 || o.skills[0] != "pdf" {
 				t.Errorf("skills = %v", o.skills)
@@ -193,8 +201,8 @@ func tarGzForAdd(t *testing.T, top string, files map[string]string) []byte {
 // project dir and verifies store, links, and lock.
 func TestAddEndToEnd(t *testing.T) {
 	payload := tarGzForAdd(t, "repo-main", map[string]string{"SKILL.md": testSkillMD})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(payload)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
 
@@ -208,7 +216,7 @@ func TestAddEndToEnd(t *testing.T) {
 	if err := os.Chdir(tmp); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chdir(origWd)
+	defer func() { _ = os.Chdir(origWd) }()
 
 	// -y with -a: no prompts.
 	var out, errOut bytes.Buffer
@@ -245,8 +253,8 @@ func TestAddEndToEnd(t *testing.T) {
 // path passes the ownership check).
 func TestAddSameNameOverwrite(t *testing.T) {
 	payload := tarGzForAdd(t, "repo-main", map[string]string{"SKILL.md": testSkillMD})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(payload)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
 	restore := stubHTTPClient(srv)
@@ -257,7 +265,7 @@ func TestAddSameNameOverwrite(t *testing.T) {
 	if err := os.Chdir(tmp); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chdir(origWd)
+	defer func() { _ = os.Chdir(origWd) }()
 
 	var out, errOut bytes.Buffer
 	for i := 0; i < 2; i++ {
@@ -292,7 +300,7 @@ func TestAddLocalLinkMode(t *testing.T) {
 	if err := os.Chdir(proj); err != nil {
 		t.Fatal(err)
 	}
-	defer os.Chdir(origWd)
+	defer func() { _ = os.Chdir(origWd) }()
 
 	var out, errOut bytes.Buffer
 	code := Main([]string{"add", "-y", "-a", "claude-code", src}, &out, &errOut)

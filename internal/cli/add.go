@@ -1,4 +1,4 @@
-// add.go implements `unpx skills add` at parity with upstream add.ts @
+// Package cli — add.go implements `unpx skills add` at parity with upstream add.ts @
 // 57217cf within the v1 scope (SPEC.md Source Coverage and Flag Parity
 // Rulings). Flow: parse → fetch → stage in a temp dir inside the store →
 // rename into place → create links → write the lock entry last. No rollback
@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
 	"unpx/internal/fetch"
 	"unpx/internal/link"
 	"unpx/internal/lock"
@@ -114,14 +113,14 @@ func splitCSV(v string) []string {
 func runAdd(argv []string, out, errOut io.Writer) int {
 	opts, err := parseAddArgs(argv)
 	if err != nil {
-		fmt.Fprintln(errOut, err)
+		_, _ = fmt.Fprintln(errOut, err)
 		return ExitUsage
 	}
 	if opts.fullDepth {
-		fmt.Fprintln(errOut, "note: --full-depth is a no-op under HTTP fetch (unpx never clones)")
+		_, _ = fmt.Fprintln(errOut, "note: --full-depth is a no-op under HTTP fetch (unpx never clones)")
 	}
 	if err := runAddFlow(opts, out, errOut); err != nil {
-		fmt.Fprintln(errOut, err)
+		_, _ = fmt.Fprintln(errOut, err)
 		return ExitError
 	}
 	return ExitOK
@@ -146,7 +145,7 @@ func fetchSource(input string) (*fetchedSource, error) {
 		if ownerRepo == "" {
 			return nil, fmt.Errorf("cannot derive owner/repo from %q", src.URL)
 		}
-		res, err := fetch.FetchGitHubArchive(ownerRepo, src.Ref, fetch.Options{})
+		res, err := fetch.GitHubArchive(ownerRepo, src.Ref, fetch.Options{})
 		if err != nil {
 			return nil, err
 		}
@@ -281,7 +280,7 @@ func computeHash(root string) (string, error) {
 }
 
 // runAddFlow executes add end to end.
-func runAddFlow(opts *addOptions, out, errOut io.Writer) error {
+func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 	if opts.source == "" {
 		return errors.New("add requires a source (owner/repo, URL, or path)")
 	}
@@ -291,7 +290,7 @@ func runAddFlow(opts *addOptions, out, errOut io.Writer) error {
 		return err
 	}
 	if fs.result != nil {
-		defer os.RemoveAll(fs.result.TempDir)
+		defer func() { _ = os.RemoveAll(fs.result.TempDir) }()
 	}
 
 	storeDir, err := canonicalSkillsDir(opts.global)
@@ -371,7 +370,7 @@ func runAddFlow(opts *addOptions, out, errOut io.Writer) error {
 			return false
 		},
 	}
-	if err := own.Check(filepath.Join(storeDir, name), name); err != nil {
+	if err := own.Check(filepath.Join(storeDir, name)); err != nil {
 		return err
 	}
 
@@ -394,7 +393,7 @@ func runAddFlow(opts *addOptions, out, errOut io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("create staging dir: %w", err)
 		}
-		defer os.RemoveAll(tmp) // no-op after a successful rename
+		defer func() { _ = os.RemoveAll(tmp) }() // no-op after a successful rename
 		if err := copyTreeForAdd(root, tmp); err != nil {
 			return fmt.Errorf("stage skill: %w", err)
 		}
@@ -417,7 +416,7 @@ func runAddFlow(opts *addOptions, out, errOut io.Writer) error {
 			return err
 		}
 		target := filepath.Join(agentDir, name)
-		if err := own.Check(target, name); err != nil {
+		if err := own.Check(target); err != nil {
 			return err
 		}
 		res, err := link.Install(root, filepath.Join(storeDir, name), target, mode)
@@ -459,7 +458,7 @@ func runAddFlow(opts *addOptions, out, errOut io.Writer) error {
 		return err
 	}
 
-	fmt.Fprintf(out, "installed %s (%s) for %s\n", name, usedMode, strings.Join(installedAgents, ", "))
+	_, _ = fmt.Fprintf(out, "installed %s (%s) for %s\n", name, usedMode, strings.Join(installedAgents, ", "))
 	return nil
 }
 
