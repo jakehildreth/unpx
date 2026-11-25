@@ -87,7 +87,7 @@ func createJunction(target, linkPath string) error {
 	*(*uint16)(unsafe.Pointer(&buf[12])) = uint16(substBytes + 2) // PrintNameOffset
 	*(*uint16)(unsafe.Pointer(&buf[14])) = uint16(printBytes)     // PrintNameLength
 
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[16])), (dataLen)/2)
+	dst := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[16])), dataLen/2)
 	n := copy(dst, subst16[:len(subst16)-1])
 	dst[n] = 0
 	m := copy(dst[n+1:], print16[:len(print16)-1])

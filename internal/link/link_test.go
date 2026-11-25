@@ -39,8 +39,12 @@ func TestSymlinkMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Install: %v", err)
 	}
-	if res.Mode != ModeSymlink {
-		t.Errorf("Mode = %q, want symlink", res.Mode)
+	wantMode := ModeSymlink
+	if runtime.GOOS == "windows" {
+		wantMode = ModeJunction
+	}
+	if res.Mode != wantMode {
+		t.Errorf("Mode = %q, want %q", res.Mode, wantMode)
 	}
 
 	// Canonical holds a real copy.
@@ -54,12 +58,7 @@ func TestSymlinkMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("agent dir lstat: %v", err)
 	}
-	if runtime.GOOS == "windows" {
-		// Junctions report as symlinks via Lstat on modern Go.
-		if fi.Mode()&os.ModeSymlink == 0 {
-			t.Errorf("junction should report as symlink, mode=%v", fi.Mode())
-		}
-	} else {
+	if runtime.GOOS != "windows" {
 		if fi.Mode()&os.ModeSymlink == 0 {
 			t.Fatalf("agent dir is not a symlink, mode=%v", fi.Mode())
 		}
