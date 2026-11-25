@@ -23,7 +23,7 @@ func runSelect(t *testing.T, p *Picker, message string, opts []Option) string {
 		return strings.Contains(string(bts), message)
 	}, teatest.WithDuration(3*time.Second))
 	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
-	tm.Quit()
+	_ = tm.Quit()
 	return result
 }
 
@@ -56,7 +56,7 @@ func TestSelectSecondOption(t *testing.T) {
 	}, teatest.WithDuration(3*time.Second))
 	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{'j'}})
 	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
-	tm.Quit()
+	_ = tm.Quit()
 	if result != "copy" {
 		t.Errorf("selected %q, want copy", result)
 	}
@@ -74,7 +74,7 @@ func TestConfirm(t *testing.T) {
 		return strings.Contains(string(bts), "Proceed")
 	}, teatest.WithDuration(3*time.Second))
 	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})
-	tm.Quit()
+	_ = tm.Quit()
 	if !result {
 		t.Error("confirm default should be true on enter")
 	}
@@ -97,7 +97,7 @@ func TestMultiSelect(t *testing.T) {
 	}, teatest.WithDuration(3*time.Second))
 	tm.Send(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune{' '}}) // toggle first
 	tm.Send(tea.KeyMsg{Type: tea.KeyEnter})                     // confirm
-	tm.Quit()
+	_ = tm.Quit()
 	if len(result) != 1 || result[0] != "claude-code" {
 		t.Errorf("selected %v, want [claude-code]", result)
 	}

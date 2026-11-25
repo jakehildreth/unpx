@@ -1,4 +1,4 @@
-// ownership.go implements the ownership check that gates every write
+// Package prompt — ownership.go implements the ownership check that gates every write
 // (SPEC.md): before writing <store>/<name> or an agent-folder entry, if the
 // path exists and the unpx lock does not list it, stop. With prompts on,
 // ask — including the interrupted-install stray message from the spec's
@@ -34,7 +34,7 @@ type Ownership struct {
 
 // Check validates that writing target for skill name is allowed. Nil when
 // allowed; ErrOwnershipRefused (or a prompt error) otherwise.
-func (o *Ownership) Check(target, name string) error {
+func (o *Ownership) Check(target string, _ string) error {
 	if _, err := os.Lstat(target); err != nil {
 		return nil // does not exist: nothing to own
 	}

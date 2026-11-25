@@ -33,7 +33,7 @@ func TestCheckUnownedInteractive(t *testing.T) {
 		Yes:         false,
 		Force:       false,
 		OwnedByLock: ownsFunc(), // nothing owned
-		Confirm: func(msg string, initial bool) (bool, error) {
+		Confirm: func(msg string, _ bool) (bool, error) {
 			askedMsg = msg
 			return true, nil // user says overwrite
 		},
@@ -78,7 +78,7 @@ func TestCheckForceOverwrites(t *testing.T) {
 		Yes:         true,
 		Force:       true,
 		OwnedByLock: ownsFunc(),
-		Confirm: func(msg string, initial bool) (bool, error) {
+		Confirm: func(_ string, _ bool) (bool, error) {
 			t.Error("force must not prompt")
 			return false, nil
 		},
@@ -99,7 +99,7 @@ func TestCheckOwnedByLock(t *testing.T) {
 
 	o := &Ownership{
 		OwnedByLock: ownsFunc(target),
-		Confirm: func(msg string, initial bool) (bool, error) {
+		Confirm: func(_ string, _ bool) (bool, error) {
 			t.Error("owned path must not prompt")
 			return false, nil
 		},
@@ -125,7 +125,7 @@ func TestCheckStrayDetection(t *testing.T) {
 	var askedMsg string
 	o := &Ownership{
 		OwnedByLock: ownsFunc(),
-		Confirm: func(msg string, initial bool) (bool, error) {
+		Confirm: func(msg string, _ bool) (bool, error) {
 			askedMsg = msg
 			return false, nil
 		},
