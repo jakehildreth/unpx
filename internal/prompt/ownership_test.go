@@ -38,7 +38,7 @@ func TestCheckUnownedInteractive(t *testing.T) {
 			return true, nil // user says overwrite
 		},
 	}
-	if err := o.Check(target, "pdf"); err != nil {
+	if err := o.Check(target); err != nil {
 		t.Fatalf("Check: %v", err)
 	}
 	if askedMsg == "" {
@@ -60,7 +60,7 @@ func TestCheckUnownedYesRefuses(t *testing.T) {
 		Force:       false,
 		OwnedByLock: ownsFunc(),
 	}
-	err := o.Check(target, "pdf")
+	err := o.Check(target)
 	if !errors.Is(err, ErrOwnershipRefused) {
 		t.Errorf("err = %v, want ErrOwnershipRefused", err)
 	}
@@ -83,7 +83,7 @@ func TestCheckForceOverwrites(t *testing.T) {
 			return false, nil
 		},
 	}
-	if err := o.Check(target, "pdf"); err != nil {
+	if err := o.Check(target); err != nil {
 		t.Fatalf("Check: %v", err)
 	}
 }
@@ -104,7 +104,7 @@ func TestCheckOwnedByLock(t *testing.T) {
 			return false, nil
 		},
 	}
-	if err := o.Check(target, "pdf"); err != nil {
+	if err := o.Check(target); err != nil {
 		t.Fatalf("Check: %v", err)
 	}
 }
@@ -130,7 +130,7 @@ func TestCheckStrayDetection(t *testing.T) {
 			return false, nil
 		},
 	}
-	err := o.Check(target, "pdf")
+	err := o.Check(target)
 	if !errors.Is(err, ErrOwnershipRefused) {
 		t.Errorf("declined stray prompt = %v, want ErrOwnershipRefused", err)
 	}
@@ -142,7 +142,7 @@ func TestCheckStrayDetection(t *testing.T) {
 // TestCheckMissingPath verifies a path that does not exist passes.
 func TestCheckMissingPath(t *testing.T) {
 	o := &Ownership{OwnedByLock: ownsFunc()}
-	if err := o.Check(filepath.Join(t.TempDir(), "nope"), "pdf"); err != nil {
+	if err := o.Check(filepath.Join(t.TempDir(), "nope")); err != nil {
 		t.Fatalf("Check: %v", err)
 	}
 }

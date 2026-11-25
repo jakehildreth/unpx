@@ -59,6 +59,14 @@ var errGitNotSupported = errors.New("generic git URLs are not yet supported (go-
 // httpClient is a seam for tests to control redirects/transport.
 var httpClient = &http.Client{Timeout: fetchTimeout}
 
+// SetHTTPClientForTest swaps the package HTTP client; the returned function
+// restores it. Tests only (fetch and downstream packages like cli).
+func SetHTTPClientForTest(c *http.Client) func() {
+	orig := httpClient
+	httpClient = c
+	return func() { httpClient = orig }
+}
+
 // Download fetches url into a fresh temp dir and returns the source root.
 // The caller removes Result.TempDir. A generic git URL (.git suffix on a
 // non-hosted path) is rejected.

@@ -1,0 +1,184 @@
+// Package cli — agents.go resolves which agents receive links for an install: explicit
+// -a/--agent flags win; --all means every agent in the table; otherwise the
+// interactive picker lists detected agents (SPEC.md, Decision 11). Agent
+// paths come from the embedded table (internal/agents).
+package cli
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unpx/internal/agents"
+	"unpx/internal/prompt"
+)
+
+// resolveAgents picks the target agents per the flags. -a/--agent skips the
+// picker entirely; --all installs to every agent; -y with neither defaults
+// to detected agents (non-interactive never prompts).
+func resolveAgents(opts *addOptions) ([]string, error) {
+	if len(opts.agents) > 0 {
+		for _, a := range opts.agents {
+			if _, ok := agents.Table[a]; !ok {
+				return nil, fmt.Errorf("unknown agent %q", a)
+			}
+		}
+		return opts.agents, nil
+	}
+	if opts.all {
+		names := make([]string, 0, len(agents.Table))
+		for name := range agents.Table {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		return names, nil
+	}
+	if opts.yes {
+		// Non-interactive default: detected agents, or the universal set when
+		// nothing is detected (upstream -y behavior installs to universal
+		// agents' shared .agents/skills).
+		if detected := detectAgents(); len(detected) > 0 {
+			return detected, nil
+		}
+		return universalAgents(opts.global), nil
+	}
+
+	// Interactive: offer detected first, then everything else.
+	detected := detectAgents()
+	var optsList []prompt.Option
+	seen := map[string]bool{}
+	for _, name := range detected {
+		seen[name] = true
+		optsList = append(optsList, agentOption(name, opts.global))
+	}
+	names := make([]string, 0, len(agents.Table))
+	for name := range agents.Table {
+		if !seen[name] {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		optsList = append(optsList, agentOption(name, opts.global))
+	}
+	return prompt.NewPicker().MultiSelect("Which agents do you want to install to?", optsList)
+}
+
+// agentOption builds the picker row for one agent.
+func agentOption(name string, global bool) prompt.Option {
+	a := agents.Table[name]
+	hint := a.SkillsDir
+	if global && a.GlobalSkillsDir != "" {
+		hint = a.GlobalSkillsDir
+	}
+	return prompt.Option{Value: name, Label: a.DisplayName, Hint: hint}
+}
+
+// detectAgents returns agents whose detection rule matches the environment
+// (upstream detectInstalledAgents). Paths with {home}/{configHome} templates
+// are expanded.
+func detectAgents() []string {
+	var out []string
+	for name, a := range agents.Table {
+		if agentDetected(a.Detect) {
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// agentDetected evaluates one detection rule.
+func agentDetected(d agents.DetectRule) bool {
+	switch d.Kind {
+	case "never", "":
+		return false
+	case "anyPathExists":
+		for _, p := range d.Paths {
+			if _, err := os.Stat(expandPathTemplate(p)); err == nil {
+				return true
+			}
+		}
+		return false
+	case "allPathsExist":
+		for _, p := range d.Paths {
+			if _, err := os.Stat(expandPathTemplate(p)); err != nil {
+				return false
+			}
+		}
+		return len(d.Paths) > 0
+	default:
+		// packageJsonHasDependency needs a package.json scan; skipped in v1.
+		return false
+	}
+}
+
+// universalAgents returns agents that read the canonical .agents/skills dir
+// directly (upstream universal agents).
+func universalAgents(global bool) []string {
+	var out []string
+	for name, a := range agents.Table {
+		if a.SkillsDir == ".agents/skills" {
+			if global && a.GlobalSkillsDir == "" {
+				continue
+			}
+			out = append(out, name)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// agentSkillsDir resolves the skills dir for one agent and scope.
+func agentSkillsDir(name string, global bool) (string, error) {
+	a, ok := agents.Table[name]
+	if !ok {
+		return "", fmt.Errorf("unknown agent %q", name)
+	}
+	if global {
+		if a.GlobalSkillsDir == "" {
+			return "", fmt.Errorf("%s does not support global skill installation", a.DisplayName)
+		}
+		return expandPathTemplate(a.GlobalSkillsDir), nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(cwd, filepath.FromSlash(a.SkillsDir)), nil
+}
+
+// expandPathTemplate expands {home}, {configHome}, and {env:VAR|default}
+// templates from the embedded agent table.
+func expandPathTemplate(t string) string {
+	home, _ := os.UserHomeDir()
+	configHome := getenv("XDG_CONFIG_HOME")
+	if configHome == "" && home != "" {
+		configHome = filepath.Join(home, ".config")
+	}
+
+	r := strings.NewReplacer("{home}", home, "{configHome}", configHome)
+	t = r.Replace(t)
+
+	// {env:VAR|default}
+	for {
+		start := strings.Index(t, "{env:")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(t[start:], "}")
+		if end < 0 {
+			break
+		}
+		end += start
+		inner := t[start+5 : end]
+		name, def, _ := strings.Cut(inner, "|")
+		val := getenv(name)
+		if val == "" {
+			val = def
+		}
+		t = t[:start] + val + t[end+1:]
+	}
+	return filepath.FromSlash(t)
+}
