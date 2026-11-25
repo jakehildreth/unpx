@@ -1,4 +1,4 @@
-// github.go fetches GitHub repo archives over HTTPS without the GitHub API:
+// Package fetch — github.go fetches GitHub repo archives over HTTPS without the GitHub API:
 // codeload.github.com/<owner>/<repo>/tar.gz/<ref> serves any branch, tag, or
 // commit SHA and does not count against the API rate limit. Auth resolution
 // follows SPEC.md Decision 10: GITHUB_TOKEN, then GH_TOKEN, then
@@ -52,11 +52,11 @@ func isGitHubHost(host string) bool {
 		host == "objects.githubusercontent.com"
 }
 
-// FetchGitHubArchive downloads the tarball for owner/repo at ref from
+// GitHubArchive downloads the tarball for owner/repo at ref from
 // codeload.github.com and extracts it, unwrapping the single top-level
 // directory GitHub adds (<repo>-<ref>/). An empty ref fetches the default
 // branch via the literal ref "HEAD". The result is always KindArchive.
-func FetchGitHubArchive(ownerRepo, ref string, opts Options) (*Result, error) {
+func GitHubArchive(ownerRepo, ref string, opts Options) (*Result, error) {
 	if ref == "" {
 		ref = "HEAD"
 	}

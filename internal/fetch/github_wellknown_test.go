@@ -18,7 +18,7 @@ import (
 
 // TestFetchGitHubArchive verifies a codeload-style tar.gz download extracts
 // and unwraps the <repo>-<ref> top directory.
-func TestFetchGitHubArchive(t *testing.T) {
+func TestGitHubArchive(t *testing.T) {
 	payload := tarGz(t, "skills-main", map[string]string{"SKILL.md": skillMD})
 
 	// Redirect codeload.github.com to the fake server via the client seam.
@@ -26,7 +26,7 @@ func TestFetchGitHubArchive(t *testing.T) {
 		if r.URL.Path != "/vercel-labs/skills/tar.gz/main" {
 			t.Errorf("unexpected path: %s", r.URL.Path)
 		}
-		w.Write(payload)
+		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
 
@@ -39,11 +39,11 @@ func TestFetchGitHubArchive(t *testing.T) {
 	httpClient.Transport = rewriteHostTransport{base: origTransport, target: srv.URL}
 	defer func() { httpClient.Transport = origTransport }()
 
-	got, err := FetchGitHubArchive("vercel-labs/skills", "main", Options{})
+	got, err := GitHubArchive("vercel-labs/skills", "main", Options{})
 	if err != nil {
 		t.Fatalf("FetchGitHubArchive: %v", err)
 	}
-	defer os.RemoveAll(got.TempDir)
+	defer func() { _ = os.RemoveAll(got.TempDir) }()
 	if got.Kind != KindArchive {
 		t.Errorf("Kind = %q, want archive", got.Kind)
 	}
@@ -79,7 +79,7 @@ func TestAuthHeaderSentOnlyToGitHubHosts(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
 		gotURL = r.URL.String()
-		w.Write(tarGz(t, "repo-main", map[string]string{"SKILL.md": skillMD}))
+		_, _ = w.Write(tarGz(t, "repo-main", map[string]string{"SKILL.md": skillMD}))
 	}))
 	defer srv.Close()
 
@@ -88,7 +88,7 @@ func TestAuthHeaderSentOnlyToGitHubHosts(t *testing.T) {
 	httpClient.Transport = rewriteHostTransport{target: srv.URL}
 	defer func() { httpClient = origClient }()
 
-	if _, err := FetchGitHubArchive("o/r", "main", Options{}); err != nil {
+	if _, err := GitHubArchive("o/r", "main", Options{}); err != nil {
 		t.Fatalf("FetchGitHubArchive: %v", err)
 	}
 	if gotAuth != "Bearer secret-token-123" {
@@ -107,7 +107,7 @@ func TestAuthHeaderAbsentForThirdParty(t *testing.T) {
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
-		w.Write([]byte(skillMD))
+		_, _ = w.Write([]byte(skillMD))
 	}))
 	defer srv.Close()
 
@@ -116,7 +116,7 @@ func TestAuthHeaderAbsentForThirdParty(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	defer os.RemoveAll(got.TempDir)
+	defer func() { _ = os.RemoveAll(got.TempDir) }()
 	if gotAuth != "" {
 		t.Errorf("third-party request carried Authorization %q", gotAuth)
 	}
@@ -127,14 +127,14 @@ func TestAuthHeaderAbsentForThirdParty(t *testing.T) {
 func TestAuthHeaderAbsentWithoutToken(t *testing.T) {
 	// Block the gh fallback: stub the exec seam to fail.
 	origExec := execCommand
-	execCommand = func(name string, args ...string) *exec.Cmd {
+	execCommand = func(_ string, _ ...string) *exec.Cmd {
 		return exec.Command("false")
 	}
 	defer func() { execCommand = origExec }()
 	var gotAuth string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotAuth = r.Header.Get("Authorization")
-		w.Write(tarGz(t, "repo-main", map[string]string{"SKILL.md": skillMD}))
+		_, _ = w.Write(tarGz(t, "repo-main", map[string]string{"SKILL.md": skillMD}))
 	}))
 	defer srv.Close()
 
@@ -143,7 +143,7 @@ func TestAuthHeaderAbsentWithoutToken(t *testing.T) {
 	httpClient.Transport = rewriteHostTransport{target: srv.URL}
 	defer func() { httpClient = origClient }()
 
-	if _, err := FetchGitHubArchive("o/r", "main", Options{}); err != nil {
+	if _, err := GitHubArchive("o/r", "main", Options{}); err != nil {
 		t.Fatalf("FetchGitHubArchive: %v", err)
 	}
 	if gotAuth != "" {
@@ -157,7 +157,7 @@ func TestWellKnownLegacyIndex(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/agent-skills/index.json":
-			json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{
 				"skills": []map[string]any{{
 					"name":        "pdf",
 					"description": "Extract text from PDFs",
@@ -165,16 +165,16 @@ func TestWellKnownLegacyIndex(t *testing.T) {
 				}},
 			})
 		case "/.well-known/agent-skills/pdf/SKILL.md":
-			w.Write([]byte(skillMD))
+			_, _ = w.Write([]byte(skillMD))
 		case "/.well-known/agent-skills/pdf/scripts/run.sh":
-			w.Write([]byte("#!/bin/sh\n"))
+			_, _ = w.Write([]byte("#!/bin/sh\n"))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
 
-	idx, err := FetchWellKnownIndex(srv.URL)
+	idx, err := DiscoverWellKnown(srv.URL)
 	if err != nil {
 		t.Fatalf("FetchWellKnownIndex: %v", err)
 	}
@@ -186,11 +186,11 @@ func TestWellKnownLegacyIndex(t *testing.T) {
 		t.Errorf("entry = %+v", e)
 	}
 
-	res, err := FetchWellKnownSkill(e, Options{})
+	res, err := WellKnownSkill(e, Options{})
 	if err != nil {
 		t.Fatalf("FetchWellKnownSkill: %v", err)
 	}
-	defer os.RemoveAll(res.TempDir)
+	defer func() { _ = os.RemoveAll(res.TempDir) }()
 	for _, p := range []string{"SKILL.md", "scripts/run.sh"} {
 		if _, err := os.Stat(filepath.Join(res.RootDir, p)); err != nil {
 			t.Errorf("missing %s: %v", p, err)
@@ -203,7 +203,7 @@ func TestWellKnownLegacyIndex(t *testing.T) {
 func TestWellKnownLegacyFallback(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/.well-known/skills/index.json" {
-			json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{
 				"skills": []map[string]any{{
 					"name":        "pdf",
 					"description": "d",
@@ -216,7 +216,7 @@ func TestWellKnownLegacyFallback(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	idx, err := FetchWellKnownIndex(srv.URL)
+	idx, err := DiscoverWellKnown(srv.URL)
 	if err != nil {
 		t.Fatalf("FetchWellKnownIndex: %v", err)
 	}
@@ -232,7 +232,7 @@ func TestWellKnownV2SkillMD(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/agent-skills/index.json":
-			json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{
 				"$schema": discoverySchemaV2,
 				"skills": []map[string]any{{
 					"name":        "pdf",
@@ -243,22 +243,22 @@ func TestWellKnownV2SkillMD(t *testing.T) {
 				}},
 			})
 		case "/.well-known/agent-skills/pdf/SKILL.md":
-			w.Write([]byte(skillMD))
+			_, _ = w.Write([]byte(skillMD))
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
 
-	idx, err := FetchWellKnownIndex(srv.URL)
+	idx, err := DiscoverWellKnown(srv.URL)
 	if err != nil {
 		t.Fatalf("FetchWellKnownIndex: %v", err)
 	}
-	res, err := FetchWellKnownSkill(idx.Entries[0], Options{})
+	res, err := WellKnownSkill(idx.Entries[0], Options{})
 	if err != nil {
 		t.Fatalf("FetchWellKnownSkill: %v", err)
 	}
-	defer os.RemoveAll(res.TempDir)
+	defer func() { _ = os.RemoveAll(res.TempDir) }()
 	if res.Kind != KindSkillMD {
 		t.Errorf("Kind = %q, want skill-md", res.Kind)
 	}
@@ -272,7 +272,7 @@ func TestWellKnownV2Archive(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/agent-skills/index.json":
-			json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{
 				"$schema": discoverySchemaV2,
 				"skills": []map[string]any{{
 					"name":        "pkg",
@@ -283,22 +283,22 @@ func TestWellKnownV2Archive(t *testing.T) {
 				}},
 			})
 		case "/.well-known/agent-skills/pkg.zip":
-			w.Write(payload)
+			_, _ = w.Write(payload)
 		default:
 			w.WriteHeader(http.StatusNotFound)
 		}
 	}))
 	defer srv.Close()
 
-	idx, err := FetchWellKnownIndex(srv.URL)
+	idx, err := DiscoverWellKnown(srv.URL)
 	if err != nil {
 		t.Fatalf("FetchWellKnownIndex: %v", err)
 	}
-	res, err := FetchWellKnownSkill(idx.Entries[0], Options{})
+	res, err := WellKnownSkill(idx.Entries[0], Options{})
 	if err != nil {
 		t.Fatalf("FetchWellKnownSkill: %v", err)
 	}
-	defer os.RemoveAll(res.TempDir)
+	defer func() { _ = os.RemoveAll(res.TempDir) }()
 	if res.Kind != KindArchive {
 		t.Errorf("Kind = %q, want archive", res.Kind)
 	}
@@ -312,7 +312,7 @@ func TestWellKnownV2DigestMismatch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/.well-known/agent-skills/index.json":
-			json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{
 				"$schema": discoverySchemaV2,
 				"skills": []map[string]any{{
 					"name":        "pdf",
@@ -323,16 +323,16 @@ func TestWellKnownV2DigestMismatch(t *testing.T) {
 				}},
 			})
 		default:
-			w.Write([]byte(skillMD))
+			_, _ = w.Write([]byte(skillMD))
 		}
 	}))
 	defer srv.Close()
 
-	idx, err := FetchWellKnownIndex(srv.URL)
+	idx, err := DiscoverWellKnown(srv.URL)
 	if err != nil {
 		t.Fatalf("FetchWellKnownIndex: %v", err)
 	}
-	_, err = FetchWellKnownSkill(idx.Entries[0], Options{})
+	_, err = WellKnownSkill(idx.Entries[0], Options{})
 	if err == nil {
 		t.Fatal("digest mismatch must error")
 	}
@@ -346,7 +346,7 @@ func TestWellKnownV2DigestMismatch(t *testing.T) {
 func TestWellKnownPathScopedIndex(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/docs/.well-known/agent-skills/index.json" {
-			json.NewEncoder(w).Encode(map[string]any{
+			_ = json.NewEncoder(w).Encode(map[string]any{
 				"skills": []map[string]any{{
 					"name":        "pdf",
 					"description": "d",
@@ -359,7 +359,7 @@ func TestWellKnownPathScopedIndex(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	idx, err := FetchWellKnownIndex(srv.URL + "/docs")
+	idx, err := DiscoverWellKnown(srv.URL + "/docs")
 	if err != nil {
 		t.Fatalf("FetchWellKnownIndex: %v", err)
 	}
@@ -370,12 +370,12 @@ func TestWellKnownPathScopedIndex(t *testing.T) {
 
 // TestWellKnownNoIndex verifies ErrNoWellKnownIndex when nothing validates.
 func TestWellKnownNoIndex(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
 
-	_, err := FetchWellKnownIndex(srv.URL)
+	_, err := DiscoverWellKnown(srv.URL)
 	if err != ErrNoWellKnownIndex {
 		t.Errorf("err = %v, want ErrNoWellKnownIndex", err)
 	}
@@ -384,8 +384,8 @@ func TestWellKnownNoIndex(t *testing.T) {
 // TestWellKnownLegacyUnsafeFileRejected verifies the all-or-nothing legacy
 // validation rejects an index containing an unsafe file path.
 func TestWellKnownLegacyUnsafeFileRejected(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		json.NewEncoder(w).Encode(map[string]any{
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{
 			"skills": []map[string]any{{
 				"name":        "pdf",
 				"description": "d",
@@ -395,7 +395,7 @@ func TestWellKnownLegacyUnsafeFileRejected(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, err := FetchWellKnownIndex(srv.URL)
+	_, err := DiscoverWellKnown(srv.URL)
 	if err != ErrNoWellKnownIndex {
 		t.Errorf("err = %v, want ErrNoWellKnownIndex (invalid index skipped)", err)
 	}

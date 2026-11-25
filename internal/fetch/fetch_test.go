@@ -83,8 +83,8 @@ func tarGz(t *testing.T, top string, files map[string]string) []byte {
 
 // TestDownloadSkillMD verifies a raw SKILL.md download lands as kind skill-md.
 func TestDownloadSkillMD(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(skillMD))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(skillMD))
 	}))
 	defer srv.Close()
 
@@ -92,7 +92,7 @@ func TestDownloadSkillMD(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	defer os.RemoveAll(got.TempDir)
+	defer func() { _ = os.RemoveAll(got.TempDir) }()
 	if got.Kind != KindSkillMD {
 		t.Errorf("Kind = %q, want skill-md", got.Kind)
 	}
@@ -112,8 +112,8 @@ func TestDownloadZip(t *testing.T) {
 		"SKILL.md":       skillMD,
 		"scripts/run.sh": "#!/bin/sh\n",
 	})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(payload)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
 
@@ -121,7 +121,7 @@ func TestDownloadZip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	defer os.RemoveAll(got.TempDir)
+	defer func() { _ = os.RemoveAll(got.TempDir) }()
 	if got.Kind != KindArchive {
 		t.Errorf("Kind = %q, want archive", got.Kind)
 	}
@@ -137,8 +137,8 @@ func TestDownloadZip(t *testing.T) {
 // TestDownloadTarGz verifies a tar.gz archive extracts to kind archive.
 func TestDownloadTarGz(t *testing.T) {
 	payload := tarGz(t, "repo-main", map[string]string{"SKILL.md": skillMD})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(payload)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
 	}))
 	defer srv.Close()
 
@@ -146,7 +146,7 @@ func TestDownloadTarGz(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Download: %v", err)
 	}
-	defer os.RemoveAll(got.TempDir)
+	defer func() { _ = os.RemoveAll(got.TempDir) }()
 	if got.Kind != KindArchive {
 		t.Errorf("Kind = %q, want archive", got.Kind)
 	}
@@ -168,8 +168,8 @@ func TestDownloadZipSlipRejected(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Write(buf.Bytes())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(buf.Bytes())
 	}))
 	defer srv.Close()
 
@@ -184,7 +184,7 @@ func TestDownloadZipSlipRejected(t *testing.T) {
 
 // TestDownloadHTTPError verifies a non-2xx response is a clear error.
 func TestDownloadHTTPError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNotFound)
 	}))
 	defer srv.Close()
@@ -200,7 +200,7 @@ func TestDownloadHTTPError(t *testing.T) {
 
 // TestDownloadEmpty verifies an empty body is rejected.
 func TestDownloadEmpty(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
 	defer srv.Close()
 
 	_, err := Download(srv.URL, Options{})

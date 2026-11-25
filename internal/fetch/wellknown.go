@@ -1,4 +1,4 @@
-// wellknown.go implements RFC 8615 well-known skills discovery at parity
+// Package fetch — wellknown.go implements RFC 8615 well-known skills discovery at parity
 // with upstream gen/upstream/providers/wellknown.ts @ 57217cf.
 //
 // Index probing order (upstream fetchIndexCandidates): for each of
@@ -84,10 +84,10 @@ type wkIndexRaw struct {
 	} `json:"skills"`
 }
 
-// FetchWellKnownIndex probes baseURL for a well-known skills index and
+// DiscoverWellKnown probes baseURL for a well-known skills index and
 // returns the first valid one, at upstream parity. ErrNoWellKnownIndex when
 // none validates.
-func FetchWellKnownIndex(baseURL string) (*WellKnownIndex, error) {
+func DiscoverWellKnown(baseURL string) (*WellKnownIndex, error) {
 	parsed, err := url.Parse(baseURL)
 	if err != nil {
 		return nil, fmt.Errorf("parse base url: %w", err)
@@ -123,7 +123,7 @@ func FetchWellKnownIndex(baseURL string) (*WellKnownIndex, error) {
 			continue
 		}
 		body, err := io.ReadAll(io.LimitReader(resp.Body, defaultDownloadMaxBytes))
-		resp.Body.Close()
+		_ = resp.Body.Close()
 		if err != nil || resp.StatusCode < 200 || resp.StatusCode > 299 {
 			continue
 		}
@@ -251,11 +251,11 @@ func resolveURL(base, ref string) (string, error) {
 	return b.ResolveReference(r).String(), nil
 }
 
-// FetchWellKnownSkill materializes one index entry into a fresh temp dir at
+// WellKnownSkill materializes one index entry into a fresh temp dir at
 // Result parity: v0.1.0 legacy entries fetch each listed file; v0.2.0
 // entries fetch the artifact URL (skill-md or archive) and verify the
 // declared digest before use. The caller removes Result.TempDir.
-func FetchWellKnownSkill(e WellKnownEntry, opts Options) (*Result, error) {
+func WellKnownSkill(e WellKnownEntry, opts Options) (*Result, error) {
 	if e.Version == "0.1.0" {
 		return fetchLegacySkill(e, opts)
 	}
@@ -276,22 +276,22 @@ func fetchLegacySkill(e WellKnownEntry, opts Options) (*Result, error) {
 
 	skillFile := filepath.Join(tempDir, "skill.md")
 	if err := downloadToFile(skillBase+"/SKILL.md", skillFile, lim, ""); err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, fmt.Errorf("fetch legacy SKILL.md: %w", err)
 	}
 	if !isSkillMarkdown(skillFile) {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, errors.New("well-known SKILL.md lacks valid frontmatter")
 	}
 
 	skillDir := filepath.Join(tempDir, "skill")
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
 	data, _ := os.ReadFile(skillFile)
 	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), data, 0o644); err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
 
@@ -301,15 +301,15 @@ func fetchLegacySkill(e WellKnownEntry, opts Options) (*Result, error) {
 		}
 		target := filepath.Join(skillDir, filepath.FromSlash(f))
 		if !isPathSafe(skillDir, target) {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, fmt.Errorf("legacy file %q escapes the skill dir", f)
 		}
 		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, err
 		}
 		if err := downloadToFile(skillBase+"/"+f, target, lim, ""); err != nil {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, fmt.Errorf("fetch legacy file %q: %w", f, err)
 		}
 	}
@@ -329,17 +329,17 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 
 	artifact := filepath.Join(tempDir, "artifact")
 	if err := downloadToFile(e.ArtifactURL, artifact, lim, ""); err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, fmt.Errorf("fetch artifact: %w", err)
 	}
 
 	sum, err := fileSHA256(artifact)
 	if err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
 	if "sha256:"+sum != e.Digest {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, fmt.Errorf("%w: skill %q: expected %s, got sha256:%s",
 			ErrDigestMismatch, e.Name, e.Digest, sum)
 	}
@@ -347,20 +347,20 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 	if e.Type == "skill-md" {
 		data, err := os.ReadFile(artifact)
 		if err != nil {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, err
 		}
 		if name, desc := parseFrontmatterNameDesc(string(data)); name == "" || desc == "" {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, errors.New("well-known artifact is not valid SKILL.md")
 		}
 		skillDir := filepath.Join(tempDir, "skill")
 		if err := os.MkdirAll(skillDir, 0o755); err != nil {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, err
 		}
 		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), data, 0o644); err != nil {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, err
 		}
 		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
@@ -368,16 +368,16 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 
 	extractDir := filepath.Join(tempDir, "extract")
 	if err := os.MkdirAll(extractDir, 0o755); err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
 	ok, err := tryExtractArchive(artifact, extractDir, lim)
 	if err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
 	if !ok {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, errors.New("well-known archive artifact is not a supported archive")
 	}
 	rootDir := singleTopLevelDir(extractDir)
@@ -386,7 +386,7 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 	}
 	// Upstream requires a SKILL.md in the extracted archive.
 	if _, err := os.Stat(filepath.Join(rootDir, "SKILL.md")); err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, errors.New("well-known archive artifact has no SKILL.md")
 	}
 	return &Result{RootDir: rootDir, TempDir: tempDir, Kind: KindArchive}, nil
@@ -398,7 +398,7 @@ func fileSHA256(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	h := sha256.New()
 	if _, err := io.Copy(h, f); err != nil {
 		return "", err

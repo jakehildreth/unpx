@@ -24,12 +24,13 @@ import (
 // Kind is the downloaded source form (upstream DownloadedSource.kind).
 type Kind string
 
+// Kind values (upstream DownloadedSource.kind).
 const (
 	KindSkillMD Kind = "skill-md"
 	KindArchive Kind = "archive"
 )
 
-var regexp_drive = regexp.MustCompile(`^[a-zA-Z]:/`)
+var regexpDrive = regexp.MustCompile(`^[a-zA-Z]:/`)
 
 // Result is a downloaded and (for archives) extracted source.
 type Result struct {
@@ -80,24 +81,24 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 	downloadedFile := filepath.Join(tempDir, "source.download")
 
 	if err := downloadToFile(url, downloadedFile, limits, authHeader); err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
 
 	if st, err := os.Stat(downloadedFile); err != nil || st.Size() == 0 {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, errors.New("download is empty")
 	}
 
 	if isSkillMarkdown(downloadedFile) {
 		skillDir := filepath.Join(tempDir, "skill")
 		if err := os.MkdirAll(skillDir, 0o755); err != nil {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, err
 		}
 		data, _ := os.ReadFile(downloadedFile)
 		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), data, 0o644); err != nil {
-			os.RemoveAll(tempDir)
+			_ = os.RemoveAll(tempDir)
 			return nil, err
 		}
 		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
@@ -105,16 +106,16 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 
 	extractDir := filepath.Join(tempDir, "extract")
 	if err := os.MkdirAll(extractDir, 0o755); err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
 	ok, err := tryExtractArchive(downloadedFile, extractDir, limits)
 	if err != nil {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
 	if !ok {
-		os.RemoveAll(tempDir)
+		_ = os.RemoveAll(tempDir)
 		return nil, errors.New("download is neither a SKILL.md nor a supported archive")
 	}
 	rootDir := singleTopLevelDir(extractDir)
@@ -180,7 +181,7 @@ func downloadToFile(url, target string, lim limits, authHeader string) error {
 	if err != nil {
 		return fmt.Errorf("download %s: %w", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
 		return fmt.Errorf("download %s: HTTP %d", url, resp.StatusCode)
@@ -193,7 +194,7 @@ func downloadToFile(url, target string, lim limits, authHeader string) error {
 	if err != nil {
 		return err
 	}
-	defer out.Close()
+	defer func() { _ = out.Close() }()
 
 	// Limit the body read to downloadMaxBytes+1 so an oversize body errors.
 	limited := io.LimitReader(resp.Body, lim.downloadMaxBytes+1)
@@ -252,7 +253,7 @@ func validateArchivePath(p string) string {
 	if normalized == "" || strings.HasSuffix(normalized, "/") {
 		return normalized
 	}
-	if strings.HasPrefix(normalized, "/") || regexp_drive.MatchString(normalized) {
+	if strings.HasPrefix(normalized, "/") || regexpDrive.MatchString(normalized) {
 		return ""
 	}
 	for _, seg := range strings.Split(normalized, "/") {
@@ -294,7 +295,7 @@ func extractZip(filePath, extractDir string, lim limits) error {
 	if err != nil {
 		return err
 	}
-	defer r.Close()
+	defer func() { _ = r.Close() }()
 	var st extractState
 	for _, f := range r.File {
 		safe := validateArchivePath(f.Name)
@@ -323,12 +324,12 @@ func extractZip(filePath, extractDir string, lim limits) error {
 		}
 		w, err := os.Create(target)
 		if err != nil {
-			rc.Close()
+			_ = rc.Close()
 			return err
 		}
 		_, copyErr := io.Copy(w, rc)
-		rc.Close()
-		w.Close()
+		_ = rc.Close()
+		_ = w.Close()
 		if copyErr != nil {
 			return copyErr
 		}
@@ -341,7 +342,7 @@ func extractTar(filePath, extractDir string, lim limits) error {
 	if err != nil {
 		return err
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var r io.Reader = f
 	// Detect gzip by magic bytes.
@@ -354,7 +355,7 @@ func extractTar(filePath, extractDir string, lim limits) error {
 		if err != nil {
 			return err
 		}
-		defer gz.Close()
+		defer func() { _ = gz.Close() }()
 		r = gz
 	} else {
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -388,7 +389,7 @@ func extractTar(filePath, extractDir string, lim limits) error {
 			if err := os.MkdirAll(target, 0o755); err != nil {
 				return err
 			}
-		case tar.TypeReg, tar.TypeRegA, tar.TypeGNUSparse:
+		case tar.TypeReg, tar.TypeGNUSparse:
 			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 				return err
 			}
@@ -397,7 +398,7 @@ func extractTar(filePath, extractDir string, lim limits) error {
 				return err
 			}
 			_, copyErr := io.Copy(w, tr)
-			w.Close()
+			_ = w.Close()
 			if copyErr != nil {
 				return copyErr
 			}
@@ -415,7 +416,7 @@ func tryExtractArchive(filePath, extractDir string, lim limits) (bool, error) {
 		return false, err
 	}
 	n, _ := f.Read(header)
-	f.Close()
+	_ = f.Close()
 	header = header[:n]
 
 	isZip := n >= 2 && header[0] == 0x50 && header[1] == 0x4b
@@ -434,8 +435,8 @@ func tryExtractArchive(filePath, extractDir string, lim limits) (bool, error) {
 		return true, nil
 	}
 	// Not an archive, or a rejected one. Reset the extract dir.
-	os.RemoveAll(extractDir)
-	os.MkdirAll(extractDir, 0o755)
+	_ = os.RemoveAll(extractDir)
+	_ = os.MkdirAll(extractDir, 0o755)
 	if strings.Contains(extractErr.Error(), "unsafe path") || strings.Contains(extractErr.Error(), "escapes") {
 		return false, extractErr // rejected archive: refuse, don't fall through
 	}
