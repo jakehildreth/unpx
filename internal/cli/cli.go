@@ -1,0 +1,96 @@
+// Package cli wires the unpx command tree: flag parsing at parity with
+// upstream cli-args.ts @ 57217cf, command dispatch, and the add flow
+// (parse → fetch → stage → rename → link → lock last). The skills
+// subcommand group is enforced in cmd/unpx before dispatch reaches here.
+package cli
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+)
+
+// Exit codes per SPEC.md.
+const (
+	ExitOK    = 0
+	ExitError = 1 // runtime failure
+	ExitUsage = 2 // usage error: bad flags, unknown command, unsupported flags
+)
+
+// aliases map command aliases to canonical commands (upstream cli.ts).
+var aliases = map[string]string{
+	"a":       "add",
+	"install": "add",
+	"i":       "add",
+	"rm":      "remove",
+	"r":       "remove",
+	"ls":      "list",
+	"upgrade": "update",
+	"search":  "find",
+	"f":       "find",
+	"s":       "find",
+}
+
+// errMetadata is the ruling for --metadata (SPEC.md Flag Parity Rulings).
+var errMetadata = errors.New("unpx has no telemetry; --metadata is not supported")
+
+// errSubagent is the ruling for --subagent (deferred; parity.md).
+var errSubagent = errors.New("--subagent is not supported (excluded; see docs/parity.md)")
+
+// Main dispatches argv (the arguments after the literal "skills" group) and
+// returns the process exit code. out/errOut receive user-facing output.
+func Main(argv []string, out, errOut io.Writer) int {
+	if len(argv) == 0 {
+		fmt.Fprintln(errOut, "missing command: usage is unpx skills <command>")
+		return ExitUsage
+	}
+
+	cmd := argv[0]
+	if canonical, ok := aliases[cmd]; ok {
+		cmd = canonical
+	}
+
+	switch cmd {
+	case "--help", "-h", "help":
+		fmt.Fprint(out, skillsHelp)
+		return ExitOK
+	case "--version", "-v", "version":
+		// cmd/unpx prints the version for the top-level form; here the
+		// subcommand form mirrors it.
+		fmt.Fprintln(out, versionString())
+		return ExitOK
+	case "add":
+		return runAdd(argv[1:], out, errOut)
+	default:
+		fmt.Fprintf(errOut, "unknown command %q: usage is unpx skills <command>\n", cmd)
+		return ExitUsage
+	}
+}
+
+// versionString is set by cmd/unpx before dispatch.
+var versionString = func() string { return "dev" }
+
+// SetVersion wires the injected build version into the subcommand form.
+func SetVersion(v string) { versionString = func() string { return v } }
+
+const skillsHelp = `unpx skills — manage agent skills without Node.js
+
+Usage: unpx skills <command> [flags]
+
+Commands:
+  add       Install skills from a source (aliases: a, install, i)
+  remove    Remove installed skills (aliases: rm, r)
+  list      List installed skills (alias: ls)
+  update    Update installed skills (alias: upgrade)
+  check     Check and repair installed skills
+  find      Search skills.sh (aliases: search, f, s)
+  use       Run a skill with an agent
+  init      Scaffold a SKILL.md
+  import    Import upstream npx skills installs
+  help      Show this help
+  version   Show the version
+`
+
+// getenv reads an environment variable (seam for tests).
+var getenv = os.Getenv
