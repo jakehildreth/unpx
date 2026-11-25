@@ -1,6 +1,7 @@
 package source
 
 import (
+	"path/filepath"
 	"testing"
 )
 
@@ -182,18 +183,23 @@ func TestParse_PrefixFragmentEquivalence(t *testing.T) {
 		})
 	}
 }
-
-// TestParse_LocalPaths verifies local path detection and resolution.
+// TestParse_LocalPaths verifies local path detection and resolution. Paths
+// are built with filepath.Join so the assertions hold on both POSIX and
+// Windows separators.
 func TestParse_LocalPaths(t *testing.T) {
-	cwd := "/base"
+	sep := string(filepath.Separator)
+	root := sep // filesystem root for building expectations
+	cwd := filepath.Join(root, "base")
+	abs := filepath.Join(root, "abs", "path")
+
 	tests := []struct {
 		input string
 		want  string
 	}{
-		{"./skill", "/base/skill"},
-		{"../skill", "/skill"},
-		{".", "/base"},
-		{"/abs/path", "/abs/path"},
+		{"./skill", filepath.Join(cwd, "skill")},
+		{"../skill", filepath.Join(root, "skill")},
+		{".", cwd},
+		{abs, abs},
 	}
 	for _, tt := range tests {
 		got, err := Parse(tt.input, Options{Cwd: cwd})
