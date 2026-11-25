@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 )
 
@@ -254,6 +255,10 @@ func isLocalPath(input string) bool {
 	return filepath.IsAbs(input) ||
 		strings.HasPrefix(input, "./") ||
 		strings.HasPrefix(input, "../") ||
+		// Windows root-relative (\foo) — Node's isAbsolute treats these as
+		// absolute; Go's filepath.IsAbs requires a drive letter or UNC.
+		// Gated to Windows: on POSIX a leading \ is a valid filename char.
+		(runtime.GOOS == "windows" && strings.HasPrefix(input, `\`)) ||
 		input == "." ||
 		input == ".." ||
 		reWindowsAbs.MatchString(input)
