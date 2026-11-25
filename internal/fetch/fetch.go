@@ -1,0 +1,471 @@
+// Package fetch downloads skill sources over HTTPS: GitHub archives,
+// well-known endpoint discovery, and direct downloads (raw SKILL.md, zip,
+// tar). Parity with upstream download-source.ts and the archive path from
+// commit eb33656. Generic git URLs are rejected until the go-git fallback
+// lands (SPEC.md, Source Coverage). Extraction validates that every path
+// stays inside the extract dir (zip-slip / traversal protection).
+package fetch
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"compress/gzip"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// Kind is the downloaded source form (upstream DownloadedSource.kind).
+type Kind string
+
+const (
+	KindSkillMD Kind = "skill-md"
+	KindArchive Kind = "archive"
+)
+
+var regexp_drive = regexp.MustCompile(`^[a-zA-Z]:/`)
+
+// Result is a downloaded and (for archives) extracted source.
+type Result struct {
+	RootDir string // where the skill files live
+	TempDir string // parent; caller removes it
+	Kind    Kind
+}
+
+// Options tunes limits (upstream DownloadSourceOptions). Zero values use the
+// defaults; the SKILLS_* env vars override both.
+type Options struct {
+	DownloadMaxBytes int64
+	ExtractMaxBytes  int64
+	ExtractMaxFiles  int
+}
+
+const (
+	defaultDownloadMaxBytes = 10 * 1024 * 1024
+	defaultExtractMaxBytes  = 25 * 1024 * 1024
+	defaultExtractMaxFiles  = 1000
+	fetchTimeout            = 30 * time.Second
+)
+
+var errGitNotSupported = errors.New("generic git URLs are not yet supported (go-git fallback pending)")
+
+// httpClient is a seam for tests to control redirects/transport.
+var httpClient = &http.Client{Timeout: fetchTimeout}
+
+// Download fetches url into a fresh temp dir and returns the source root.
+// The caller removes Result.TempDir. A generic git URL (.git suffix on a
+// non-hosted path) is rejected.
+func Download(url string, opts Options) (*Result, error) {
+	return download(url, opts, "")
+}
+
+// download is Download with an optional Authorization header value.
+func download(url string, opts Options, authHeader string) (*Result, error) {
+	limits := resolveLimits(opts)
+
+	if strings.HasSuffix(url, ".git") && !isHostedArtifact(url) {
+		return nil, errGitNotSupported
+	}
+
+	tempDir, err := os.MkdirTemp("", "skills-download-")
+	if err != nil {
+		return nil, fmt.Errorf("create temp dir: %w", err)
+	}
+	downloadedFile := filepath.Join(tempDir, "source.download")
+
+	if err := downloadToFile(url, downloadedFile, limits, authHeader); err != nil {
+		os.RemoveAll(tempDir)
+		return nil, err
+	}
+
+	if st, err := os.Stat(downloadedFile); err != nil || st.Size() == 0 {
+		os.RemoveAll(tempDir)
+		return nil, errors.New("download is empty")
+	}
+
+	if isSkillMarkdown(downloadedFile) {
+		skillDir := filepath.Join(tempDir, "skill")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			os.RemoveAll(tempDir)
+			return nil, err
+		}
+		data, _ := os.ReadFile(downloadedFile)
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), data, 0o644); err != nil {
+			os.RemoveAll(tempDir)
+			return nil, err
+		}
+		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
+	}
+
+	extractDir := filepath.Join(tempDir, "extract")
+	if err := os.MkdirAll(extractDir, 0o755); err != nil {
+		os.RemoveAll(tempDir)
+		return nil, err
+	}
+	ok, err := tryExtractArchive(downloadedFile, extractDir, limits)
+	if err != nil {
+		os.RemoveAll(tempDir)
+		return nil, err
+	}
+	if !ok {
+		os.RemoveAll(tempDir)
+		return nil, errors.New("download is neither a SKILL.md nor a supported archive")
+	}
+	rootDir := singleTopLevelDir(extractDir)
+	if rootDir == "" {
+		rootDir = extractDir
+	}
+	return &Result{RootDir: rootDir, TempDir: tempDir, Kind: KindArchive}, nil
+}
+
+type limits struct {
+	downloadMaxBytes int64
+	extractMaxBytes  int64
+	extractMaxFiles  int
+}
+
+func resolveLimits(o Options) limits {
+	return limits{
+		downloadMaxBytes: envInt64("SKILLS_DOWNLOAD_MAX_BYTES", posOr(o.DownloadMaxBytes, defaultDownloadMaxBytes)),
+		extractMaxBytes:  envInt64("SKILLS_EXTRACT_MAX_BYTES", posOr(o.ExtractMaxBytes, defaultExtractMaxBytes)),
+		extractMaxFiles:  envInt("SKILLS_EXTRACT_MAX_FILES", posOrInt(o.ExtractMaxFiles, defaultExtractMaxFiles)),
+	}
+}
+
+func posOr(v, def int64) int64 {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func posOrInt(v, def int) int {
+	if v > 0 {
+		return v
+	}
+	return def
+}
+
+func envInt64(name string, def int64) int64 {
+	var v int64
+	if _, err := fmt.Sscanf(os.Getenv(name), "%d", &v); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+func envInt(name string, def int) int {
+	var v int
+	if _, err := fmt.Sscanf(os.Getenv(name), "%d", &v); err == nil && v > 0 {
+		return v
+	}
+	return def
+}
+
+func downloadToFile(url, target string, lim limits, authHeader string) error {
+	req, err := http.NewRequest(http.MethodGet, url, nil)
+	if err != nil {
+		return fmt.Errorf("build request: %w", err)
+	}
+	if authHeader != "" {
+		req.Header.Set("Authorization", authHeader)
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("download %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		return fmt.Errorf("download %s: HTTP %d", url, resp.StatusCode)
+	}
+	if resp.ContentLength > lim.downloadMaxBytes {
+		return fmt.Errorf("download exceeds %d bytes", lim.downloadMaxBytes)
+	}
+
+	out, err := os.Create(target)
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+
+	// Limit the body read to downloadMaxBytes+1 so an oversize body errors.
+	limited := io.LimitReader(resp.Body, lim.downloadMaxBytes+1)
+	n, err := io.Copy(out, limited)
+	if err != nil {
+		return err
+	}
+	if n > lim.downloadMaxBytes {
+		return fmt.Errorf("download exceeds %d bytes", lim.downloadMaxBytes)
+	}
+	return nil
+}
+
+// isSkillMarkdown reports whether the file has frontmatter with name and
+// description strings (upstream isValidSkillMarkdown).
+func isSkillMarkdown(path string) bool {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	name, desc := parseFrontmatterNameDesc(string(data))
+	return name != "" && desc != ""
+}
+
+// parseFrontmatterNameDesc extracts name and description from YAML-style
+// frontmatter delimited by --- lines. Minimal: these two keys only.
+func parseFrontmatterNameDesc(content string) (name, description string) {
+	if !strings.HasPrefix(content, "---") {
+		return "", ""
+	}
+	end := strings.Index(content[3:], "\n---")
+	if end < 0 {
+		return "", ""
+	}
+	fm := content[3 : 3+end]
+	for _, line := range strings.Split(fm, "\n") {
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		switch strings.TrimSpace(k) {
+		case "name":
+			name = strings.Trim(strings.TrimSpace(v), `"'`)
+		case "description":
+			description = strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return name, description
+}
+
+// validateArchivePath rejects absolute paths, drive letters, and ".."
+// segments; returns the cleaned relative path or "".
+func validateArchivePath(p string) string {
+	normalized := strings.ReplaceAll(p, `\`, "/")
+	normalized = strings.TrimPrefix(normalized, "./")
+	if normalized == "" || strings.HasSuffix(normalized, "/") {
+		return normalized
+	}
+	if strings.HasPrefix(normalized, "/") || regexp_drive.MatchString(normalized) {
+		return ""
+	}
+	for _, seg := range strings.Split(normalized, "/") {
+		if seg == ".." {
+			return ""
+		}
+	}
+	return normalized
+}
+
+// isPathSafe reports whether target stays inside base.
+func isPathSafe(base, target string) bool {
+	b, err1 := filepath.Abs(base)
+	tg, err2 := filepath.Abs(target)
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return tg == b || strings.HasPrefix(tg, b+string(filepath.Separator))
+}
+
+type extractState struct {
+	bytes, entries int64
+}
+
+func (s *extractState) increment(size int64, lim limits) error {
+	s.entries++
+	if s.entries > int64(lim.extractMaxFiles) {
+		return fmt.Errorf("archive has too many files (max %d)", lim.extractMaxFiles)
+	}
+	s.bytes += size
+	if s.bytes > lim.extractMaxBytes {
+		return fmt.Errorf("archive too large (max %d bytes)", lim.extractMaxBytes)
+	}
+	return nil
+}
+
+func extractZip(filePath, extractDir string, lim limits) error {
+	r, err := zip.OpenReader(filePath)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	var st extractState
+	for _, f := range r.File {
+		safe := validateArchivePath(f.Name)
+		if safe == "" && !strings.HasSuffix(f.Name, "/") {
+			return fmt.Errorf("archive entry %q is an unsafe path", f.Name)
+		}
+		target := filepath.Join(extractDir, safe)
+		if !isPathSafe(extractDir, target) {
+			return fmt.Errorf("archive entry %q escapes the extract dir", f.Name)
+		}
+		if err := st.increment(int64(f.UncompressedSize64), lim); err != nil {
+			return err
+		}
+		if f.FileInfo().IsDir() {
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+			return err
+		}
+		rc, err := f.Open()
+		if err != nil {
+			return err
+		}
+		w, err := os.Create(target)
+		if err != nil {
+			rc.Close()
+			return err
+		}
+		_, copyErr := io.Copy(w, rc)
+		rc.Close()
+		w.Close()
+		if copyErr != nil {
+			return copyErr
+		}
+	}
+	return nil
+}
+
+func extractTar(filePath, extractDir string, lim limits) error {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	var r io.Reader = f
+	// Detect gzip by magic bytes.
+	var magic [2]byte
+	if _, err := io.ReadFull(f, magic[:]); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return err
+		}
+		defer gz.Close()
+		r = gz
+	} else {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+	}
+
+	tr := tar.NewReader(r)
+	var st extractState
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		safe := validateArchivePath(hdr.Name)
+		if safe == "" && hdr.Typeflag != tar.TypeDir {
+			return fmt.Errorf("archive entry %q is an unsafe path", hdr.Name)
+		}
+		target := filepath.Join(extractDir, safe)
+		if !isPathSafe(extractDir, target) {
+			return fmt.Errorf("archive entry %q escapes the extract dir", hdr.Name)
+		}
+		if err := st.increment(hdr.Size, lim); err != nil {
+			return err
+		}
+		switch hdr.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(target, 0o755); err != nil {
+				return err
+			}
+		case tar.TypeReg, tar.TypeRegA, tar.TypeGNUSparse:
+			if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+				return err
+			}
+			w, err := os.Create(target)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(w, tr)
+			w.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+		}
+	}
+	return nil
+}
+
+// tryExtractArchive detects zip/gzip/tar by magic and extracts. Returns
+// (false, nil) when the file is not a recognizable archive.
+func tryExtractArchive(filePath, extractDir string, lim limits) (bool, error) {
+	header := make([]byte, 512)
+	f, err := os.Open(filePath)
+	if err != nil {
+		return false, err
+	}
+	n, _ := f.Read(header)
+	f.Close()
+	header = header[:n]
+
+	isZip := n >= 2 && header[0] == 0x50 && header[1] == 0x4b
+	isGzip := n >= 2 && header[0] == 0x1f && header[1] == 0x8b
+
+	var extractErr error
+	switch {
+	case isZip:
+		extractErr = extractZip(filePath, extractDir, lim)
+	case isGzip:
+		extractErr = extractTar(filePath, extractDir, lim)
+	default:
+		extractErr = extractTar(filePath, extractDir, lim)
+	}
+	if extractErr == nil {
+		return true, nil
+	}
+	// Not an archive, or a rejected one. Reset the extract dir.
+	os.RemoveAll(extractDir)
+	os.MkdirAll(extractDir, 0o755)
+	if strings.Contains(extractErr.Error(), "unsafe path") || strings.Contains(extractErr.Error(), "escapes") {
+		return false, extractErr // rejected archive: refuse, don't fall through
+	}
+	return false, nil
+}
+
+// singleTopLevelDir returns the single visible top-level directory in dir, or
+// "" when there isn't exactly one (upstream getSingleTopLevelDirectory).
+func singleTopLevelDir(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	var visible []os.DirEntry
+	for _, e := range entries {
+		if e.Name() != "__MACOSX" {
+			visible = append(visible, e)
+		}
+	}
+	if len(visible) != 1 || !visible[0].IsDir() {
+		return ""
+	}
+	return filepath.Join(dir, visible[0].Name())
+}
+
+// isHostedArtifact reports whether url is a hosted raw/archive/release asset
+// (same hosts as upstream isHostedArtifactUrl), which are downloadable even
+// with a .git-looking suffix.
+func isHostedArtifact(url string) bool {
+	return strings.Contains(url, "raw.githubusercontent.com") ||
+		strings.Contains(url, "codeload.github.com") ||
+		strings.Contains(url, "objects.githubusercontent.com")
+}
