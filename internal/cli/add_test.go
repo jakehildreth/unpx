@@ -12,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -306,13 +307,20 @@ func TestAddLocalLinkMode(t *testing.T) {
 	if !strings.Contains(string(lockData), `"mode":"link"`) {
 		t.Errorf("lock should record link mode: %s", lockData)
 	}
-	// Canonical entry is a symlink back to the source.
-	fi, err := os.Lstat(filepath.Join(proj, ".agents", "skills", "pdf"))
-	if err != nil {
-		t.Fatal(err)
+	// Canonical entry is a link back to the source (symlink on Unix,
+	// junction on Windows — os.Lstat does not flag junctions as symlinks
+	// on all Go versions, so resolution is the portable proof).
+	if _, err := os.Stat(filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")); err != nil {
+		t.Errorf("canonical entry must resolve to the source: %v", err)
 	}
-	if fi.Mode()&os.ModeSymlink == 0 {
-		t.Error("canonical store entry should be a symlink in link mode")
+	if runtime.GOOS != "windows" {
+		fi, err := os.Lstat(filepath.Join(proj, ".agents", "skills", "pdf"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fi.Mode()&os.ModeSymlink == 0 {
+			t.Error("canonical store entry should be a symlink in link mode")
+		}
 	}
 }
 
