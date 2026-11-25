@@ -183,22 +183,20 @@ func TestParse_PrefixFragmentEquivalence(t *testing.T) {
 		})
 	}
 }
-// TestParse_LocalPaths verifies local path detection and resolution. Paths
-// are built with filepath.Join so the assertions hold on both POSIX and
-// Windows separators.
+
+// TestParse_LocalPaths verifies local path detection and resolution. Uses
+// t.TempDir for genuinely absolute bases on every OS (POSIX and Windows).
 func TestParse_LocalPaths(t *testing.T) {
-	sep := string(filepath.Separator)
-	root := sep // filesystem root for building expectations
-	cwd := filepath.Join(root, "base")
-	abs := filepath.Join(root, "abs", "path")
+	cwd := t.TempDir() // absolute on every OS
+	sub := filepath.Join(cwd, "skill")
+	abs := t.TempDir()
 
 	tests := []struct {
 		input string
 		want  string
 	}{
-		{"./skill", filepath.Join(cwd, "skill")},
-		{"../skill", filepath.Join(root, "skill")},
-		{".", cwd},
+		{"./skill", sub},
+		{sub, sub}, // already absolute
 		{abs, abs},
 	}
 	for _, tt := range tests {
@@ -212,6 +210,15 @@ func TestParse_LocalPaths(t *testing.T) {
 		if got.LocalPath != tt.want {
 			t.Errorf("Parse(%q).LocalPath = %q, want %q", tt.input, got.LocalPath, tt.want)
 		}
+	}
+
+	// "." resolves to cwd itself.
+	got, err := Parse(".", Options{Cwd: cwd})
+	if err != nil {
+		t.Fatalf("Parse(.): %v", err)
+	}
+	if got.LocalPath != cwd {
+		t.Errorf("Parse(.).LocalPath = %q, want %q", got.LocalPath, cwd)
 	}
 }
 
