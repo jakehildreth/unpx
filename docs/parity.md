@@ -44,9 +44,53 @@ Behavior notes:
 - **Generic git URLs** (GitLab, self-hosted, `git@`, `.git` suffix): clear
   "not yet supported" error until the go-git fallback (post-v1).
 
-## remove / list / init
+## remove (aliases `rm`, `r`)
 
-Pending M3.
+| Flag | Status | Notes |
+|---|---|---|
+| `-g` / `--global` | implemented | |
+| `-y` / `--yes` | implemented | skips the confirm prompt |
+| `--all` | implemented | removes only unpx-lock entries; upstream-managed and user-authored skills survive |
+| `-s` / `--skill` | implemented | name selection; `*` is the documented synonym for `--all` |
+| `-a` / `--agent` | implemented | restricts removal to the listed agents' dirs; store copy and lock entry go only when no other agent still links the skill |
+
+Behavior notes:
+
+- **Ownership:** remove deletes only what unpx owns. Disk targets come from the
+  unpx lock entry (store dir + listed agent dirs), never from a disk scan, so
+  upstream-installed skills are untouchable. Verified by `TestRemoveOwnedSkill`
+  and `TestRemoveAll`.
+- **`--all` + names** is refused (upstream footgun guard, #604).
+- Lock keys are matched by sanitized name or exact source (upstream
+  `resolveSkillsToRemove`).
+
+## list (alias `ls`)
+
+| Flag | Status | Notes |
+|---|---|---|
+| `-g` / `--global` | implemented | |
+| `--json` | implemented | shape mirrors upstream list.ts plus `managedBy` |
+| `-a` / `--agent` | implemented | filters unpx skills to those installed for the agent |
+
+Behavior notes:
+
+- Upstream-managed skills (from `.skill-lock.json` / `skills-lock.json`) are
+  shown marked `managed by npx skills`. Upstream's text output has no such
+  marker; unpx adds it so users can tell the two apart (SPEC.md M3). The JSON
+  shape is upstream's plus the `managedBy` field.
+- Upstream's `status` field (tracked/untracked/modified) is not yet
+  implemented; it needs the drift-hash scan, which lands with M4 `check`.
+
+## init
+
+| Flag | Status | Notes |
+|---|---|---|
+| `[name]` positional | implemented | scaffolds `<name>/SKILL.md`; bare `init` uses the cwd name |
+
+Behavior notes:
+
+- Template is byte-compatible with upstream `runInit` (cli.ts @ 57217cf).
+- Existing `SKILL.md` is never overwritten.
 
 ## update / check
 

@@ -75,6 +75,12 @@ func Main(argv []string, out, errOut io.Writer) int {
 		return ExitOK
 	case "add":
 		return runAdd(argv[1:], out, errOut)
+	case "remove":
+		return runRemove(argv[1:], out, errOut)
+	case "list":
+		return runList(argv[1:], out, errOut)
+	case "init":
+		return runInit(argv[1:], out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q: usage is unpx skills <command>\n", cmd)
 		return ExitUsage
