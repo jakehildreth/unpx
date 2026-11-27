@@ -102,7 +102,7 @@ func TestFindNoResults(t *testing.T) {
 // TestFindServerDown verifies an unreachable skills.sh is exit 1 with a
 // clear message (SPEC.md find Failure Behavior).
 func TestFindServerDown(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	srv.Close() // immediately unreachable
 	restore := stubFindAPI(t, srv.URL)
 	defer restore()

@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
-
 	"unpx/internal/fetch"
 	"unpx/internal/link"
 	"unpx/internal/lock"

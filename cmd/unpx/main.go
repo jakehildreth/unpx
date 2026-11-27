@@ -7,8 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
-
 	"unpx/internal/cli"
+
 	versioncheck "unpx/internal/version"
 )
 

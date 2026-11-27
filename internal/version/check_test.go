@@ -89,7 +89,7 @@ func TestCurrentVersionSilent(t *testing.T) {
 // TestFailureIsSilent verifies an unreachable server prints nothing and
 // returns promptly.
 func TestFailureIsSilent(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {}))
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	srv.Close() // unreachable
 
 	var errOut bytes.Buffer
@@ -107,7 +107,7 @@ func TestFailureIsSilent(t *testing.T) {
 // redirect (the redirect target is not requested).
 func TestNoRedirects(t *testing.T) {
 	followed := false
-	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	target := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		followed = true
 	}))
 	defer target.Close()
