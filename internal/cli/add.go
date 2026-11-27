@@ -366,28 +366,9 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 	if err != nil {
 		return err
 	}
-
-	// Resolve target agents before taking the lockfile: the interactive
-	// picker writes lastSelectedAgents to the global lock and must not
-	// contend with our own held lock (non-blocking flock refuses the same
-	// process too).
-	targetAgents, err := resolveAgents(opts)
-	if err != nil {
+	if err := os.MkdirAll(filepath.Dir(lp), 0o755); err != nil {
 		return err
 	}
-
-	// Acquire the lockfile for the whole read-modify-write.
-	release, err := lock.Acquire(lp)
-	if err != nil {
-		return err
-	}
-	defer release()
-
-	lk, err := lock.Read(lp)
-	if err != nil {
-		return err
-	}
-
 	// The skill root: for archives, the subpath inside the extracted repo.
 	root := ""
 	if fs.result != nil {
@@ -405,6 +386,130 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 		}
 	}
 
+	// Discover skills in the source (upstream discoverSkills): every dir
+	// with a SKILL.md, at any depth (skills/<name>/, nested groups, …).
+	skillDirs := discoverSkillDirs(root)
+	if len(skillDirs) == 0 {
+		return fmt.Errorf("no SKILL.md found in source")
+	}
+
+	// Picker order matches upstream: skills first, then agents. Both run
+	// before the lockfile so their lock writes (lastSelectedAgents) can't
+	// deadlock against our own held flock.
+	selected, err := selectSkillsToInstall(skillDirs, opts)
+	if err != nil {
+		return err
+	}
+	targetAgents, err := resolveAgents(opts)
+	if err != nil {
+		return err
+	}
+
+	// Acquire the lockfile for the whole read-modify-write.
+	release, err := lock.Acquire(lp)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	lk, err := lock.Read(lp)
+	if err != nil {
+		return err
+	}
+
+	for _, dir := range selected {
+		if err := installOne(dir, fs, opts, targetAgents, lk, storeDir, lp, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// discoverSkillDirs returns every directory under root holding a SKILL.md,
+// at any depth, sorted for deterministic output (upstream discoverSkills
+// with full-depth search).
+func discoverSkillDirs(root string) []string {
+	var dirs []string
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // skip unreadable subtrees
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && path != root {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == "SKILL.md" {
+			dirs = append(dirs, filepath.Dir(path))
+		}
+		return nil
+	})
+	sort.Strings(dirs)
+	return dirs
+}
+
+// skillDisplayName returns the picker/lock name for a skill dir: the
+// frontmatter name, else the directory base name.
+func skillDisplayName(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+	if err != nil {
+		return filepath.Base(dir)
+	}
+	if name, _ := parseFrontmatterName(string(data)); name != "" {
+		return name
+	}
+	return filepath.Base(dir)
+}
+
+// selectSkillsToInstall picks skills per flags: -s/--skill selects by name
+// (repeatable, comma-separated); -y installs everything; otherwise the
+// searchable picker (upstream searchMultiselect with selectAll).
+func selectSkillsToInstall(dirs []string, opts *addOptions) ([]string, error) {
+	byName := map[string]string{}
+	names := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		n := skillDisplayName(d)
+		byName[n] = d
+		names = append(names, n)
+	}
+
+	if len(opts.skills) > 0 {
+		var out []string
+		for _, want := range opts.skills {
+			d, ok := byName[want]
+			if !ok {
+				return nil, fmt.Errorf("skill %q not found in source", want)
+			}
+			out = append(out, d)
+		}
+		return out, nil
+	}
+	if len(dirs) == 1 || opts.yes {
+		return dirs, nil
+	}
+
+	optsList := make([]prompt.Option, 0, len(dirs))
+	for _, n := range names {
+		optsList = append(optsList, prompt.Option{Value: n, Label: n})
+	}
+	selected, err := prompt.NewPicker().MultiSelectPreselected("Select skills to install", optsList, names)
+	if err != nil {
+		return nil, err
+	}
+	if len(selected) == 0 {
+		return nil, errors.New("no skills selected")
+	}
+	out := make([]string, 0, len(selected))
+	for _, n := range selected {
+		out = append(out, byName[n])
+	}
+	return out, nil
+}
+
+// installOne installs one skill dir: ownership check, stage into the store,
+// link per agent, lock entry last.
+func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents []string, lk *lock.File, storeDir, lp string, out io.Writer) error {
 	name := skillDirName(root, opts.rename)
 
 	if len(targetAgents) == 0 {
