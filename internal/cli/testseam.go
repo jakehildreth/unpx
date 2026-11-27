@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"unpx/internal/fetch"
+	"unpx/internal/lock"
 )
 
 // stubFetchClient points the fetch package's HTTP client at srv and rewrites
@@ -34,4 +35,9 @@ func (rt rewriteHostTransport) RoundTrip(req *http.Request) (*http.Response, err
 	clone.URL.Scheme = "http"
 	clone.URL.Host = strings.TrimPrefix(rt.target, "http://")
 	return base.RoundTrip(clone)
+}
+
+// lockReadForTest reads an unpx lock for assertions.
+func lockReadForTest(path string) (*lock.File, error) {
+	return lock.Read(path)
 }

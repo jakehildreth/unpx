@@ -92,9 +92,37 @@ Behavior notes:
 - Template is byte-compatible with upstream `runInit` (cli.ts @ 57217cf).
 - Existing `SKILL.md` is never overwritten.
 
-## update / check
+## update (alias `upgrade`) / check
 
-Pending M4.
+| Flag | Status | Notes |
+|---|---|---|
+| `-g` / `--global` | implemented | |
+| `-p` / `--project` | implemented | both flags → both scopes |
+| `-y` / `--yes` | implemented | non-interactive scope auto-detect (upstream: project if project skills exist, else global) |
+| `[skills...]` positional | implemented | case-insensitive substring filter (upstream matchesSkillFilter) |
+
+Behavior notes:
+
+- **Detection:** each locked skill's source is re-fetched over HTTP (GitHub
+  archive, well-known, or direct download) and its folder re-hashed; a
+  mismatch with the lock's `computedHash` means an update. Upstream compares
+  GitHub tree SHAs via the Trees API or a git clone; unpx hashes the fetched
+  archive instead — same verdict, no git dependency (Decision 6).
+- **check mode** (upstream `runUpdate(args, 'check')`): reports
+  "↑ <name> has an update" per outdated skill and exits 1 without
+  installing. Verified by `TestCheckReportsOutdated`.
+- **Copies stay copies:** reinstall honors the lock's `mode` (upstream fix
+  34a28bf). Verified by `TestUpdateCopyStaysCopy`.
+- **check repairs:** broken agent symlinks/junctions whose target is missing
+  are re-linked from the store (verified by `TestCheckRepairsBrokenLink`;
+  the Windows junction case shares `link.Install`).
+- **Stray removal:** check removes store folders that look unpx-made (have a
+  SKILL.md) but are in neither the unpx lock nor the upstream locks. The
+  upstream-lock exclusion guards the shared store (Decision 8); regression
+  test `TestCheckKeepsUpstreamManagedSkills`.
+- **Scope picker:** upstream prompts interactively when no flag and TTY;
+  unpx currently follows the non-interactive auto-detect path
+  unconditionally. Interactive picker tracked as a gap.
 
 ## find / use
 

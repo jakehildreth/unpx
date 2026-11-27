@@ -77,6 +77,10 @@ func Main(argv []string, out, errOut io.Writer) int {
 		return runAdd(argv[1:], out, errOut)
 	case "remove":
 		return runRemove(argv[1:], out, errOut)
+	case "update":
+		return runUpdate(argv[1:], out, errOut)
+	case "check":
+		return runCheck(argv[1:], out, errOut)
 	case "list":
 		return runList(argv[1:], out, errOut)
 	case "init":
