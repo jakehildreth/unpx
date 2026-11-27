@@ -167,4 +167,21 @@ Behavior notes:
 
 ## import
 
-Pending M6.
+| Flag | Status | Notes |
+|---|---|---|
+| `-g` / `--global` | implemented | import only the upstream global lock |
+| `-p` / `--project` | implemented | import only the upstream project lock |
+| `-y` / `--yes` | implemented | accepted; import never prompts |
+
+Behavior notes:
+
+- import has no upstream counterpart; it is an unpx addition (SPEC.md M6).
+  It copies entries from the upstream locks into the unpx lock so `list`,
+  `update`, and `check` see npx skills installs.
+- Never writes upstream files; verified by a content-equality assertion in
+  `TestImportProjectV2`.
+- Idempotent: names the unpx lock already owns are skipped, so a second
+  import changes nothing (`TestImportIdempotent`).
+- Local upstream sources import with `mode: link` (upstream InstallMode).
+- Unknown upstream schema version → clear error naming the version, exit 1
+  (`TestImportUnknownVersion`); never a silent skip.

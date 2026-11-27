@@ -89,6 +89,8 @@ func Main(argv []string, out, errOut io.Writer) int {
 		return runUse(argv[1:], out, errOut)
 	case "init":
 		return runInit(argv[1:], out, errOut)
+	case "import":
+		return runImport(argv[1:], out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q: usage is unpx skills <command>\n", cmd)
 		return ExitUsage
