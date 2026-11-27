@@ -156,7 +156,15 @@ func marshalSorted(f *File) ([]byte, error) {
 		}
 		fmt.Fprintf(&buf, "\n    %s: %s", goJSONString(name), entryJSON)
 	}
-	buf.WriteString("\n  }\n}\n")
+	buf.WriteString("\n  }")
+	if len(f.LastSelectedAgents) > 0 {
+		agentsJSON, err := json.Marshal(f.LastSelectedAgents)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&buf, ",\n  \"lastSelectedAgents\": %s", agentsJSON)
+	}
+	buf.WriteString("\n}\n")
 	return buf.Bytes(), nil
 }
 

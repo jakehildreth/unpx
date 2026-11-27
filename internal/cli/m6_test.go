@@ -49,9 +49,20 @@ func copyFile(t *testing.T, src, dst string) {
 	}
 }
 
+// isolateGlobal pins HOME and XDG_STATE_HOME to a temp dir so import's
+// global scope never touches the real global lock (a running unpx holds its
+// lockfile; tests must not contend with real state).
+func isolateGlobal(t *testing.T) {
+	t.Helper()
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
+}
+
 // TestImportProjectV2 verifies a project v2 fixture imports into the unpx
 // project lock.
 func TestImportProjectV2(t *testing.T) {
+	isolateGlobal(t)
 	fix := fixtureSrc(t, "project-v2.skills-lock.json")
 	proj := t.TempDir()
 	chdir(t, proj)
@@ -99,6 +110,7 @@ func TestImportProjectV2(t *testing.T) {
 // TestImportProjectV1 verifies the v1 fixture imports (in-memory migration
 // view per uplock.ReadProject).
 func TestImportProjectV1(t *testing.T) {
+	isolateGlobal(t)
 	fix := fixtureSrc(t, "project-v1.skills-lock.json")
 	proj := t.TempDir()
 	chdir(t, proj)
@@ -160,6 +172,7 @@ func TestImportGlobalV3(t *testing.T) {
 
 // TestImportIdempotent verifies a second import changes nothing.
 func TestImportIdempotent(t *testing.T) {
+	isolateGlobal(t)
 	fix := fixtureSrc(t, "project-v2.skills-lock.json")
 	proj := t.TempDir()
 	chdir(t, proj)
@@ -191,6 +204,7 @@ func TestImportIdempotent(t *testing.T) {
 // TestImportKeepsUnpxEntries verifies import never deletes skills the unpx
 // lock already owns (add-installed entries survive).
 func TestImportKeepsUnpxEntries(t *testing.T) {
+	isolateGlobal(t)
 	fix := fixtureSrc(t, "project-v2.skills-lock.json")
 	proj := t.TempDir()
 	chdir(t, proj)
@@ -221,6 +235,7 @@ func TestImportKeepsUnpxEntries(t *testing.T) {
 // TestImportUnknownVersion verifies an unknown upstream schema version is a
 // clear error, never silent.
 func TestImportUnknownVersion(t *testing.T) {
+	isolateGlobal(t)
 	proj := t.TempDir()
 	chdir(t, proj)
 	if err := os.WriteFile(filepath.Join(proj, "skills-lock.json"), []byte(`{"version":99,"skills":{}}`), 0o644); err != nil {
