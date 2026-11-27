@@ -493,7 +493,7 @@ func selectSkillsToInstall(dirs []string, opts *addOptions) ([]string, error) {
 	for _, n := range names {
 		optsList = append(optsList, prompt.Option{Value: n, Label: n})
 	}
-	selected, err := prompt.NewPicker().MultiSelectPreselected("Select skills to install", optsList, names)
+	selected, err := prompt.NewPicker().MultiSelect("Select skills to install", optsList)
 	if err != nil {
 		return nil, err
 	}
