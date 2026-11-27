@@ -1,0 +1,109 @@
+name: upstream-watch
+
+# Daily diff of the vendored gen/upstream/ files against upstream's newest
+# main (SPEC.md M8). On a change, regenerate the agent table, update the PIN
+# file, and open a PR. The pin moves only through that reviewed PR.
+
+on:
+  schedule:
+    - cron: '17 4 * * *' # daily
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: latest upstream commit
+        id: upstream
+        run: |
+          sha=$(gh api repos/vercel-labs/skills/commits/main --jq .sha)
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "short=${sha:0:7}" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: compare pin
+        id: pin
+        run: |
+          pinned=$(cat gen/upstream/PIN)
+          echo "pinned=$pinned" >> "$GITHUB_OUTPUT"
+          if [ "$pinned" = "${{ steps.upstream.outputs.short }}" ] || [ "$pinned" = "${{ steps.upstream.outputs.sha }}" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: diff vendored files
+        if: steps.pin.outputs.changed == 'true'
+        run: |
+          # Report which vendored files differ at the new commit (log only;
+          # the re-vendor step below is authoritative).
+          gh api "repos/vercel-labs/skills/compare/${{ steps.pin.outputs.pinned }}...${{ steps.upstream.outputs.sha }}" \
+            --jq '.files[].filename' | grep '^src/' || true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: re-vendor upstream sources
+        if: steps.pin.outputs.changed == 'true'
+        run: |
+          set -e
+          sha="${{ steps.upstream.outputs.sha }}"
+          for f in $(cd gen/upstream && find . -name '*.ts' -type f | sed 's|^\./||'); do
+            code=$(curl -s -o "gen/upstream/$f" -w '%{http_code}' \
+              "https://raw.githubusercontent.com/vercel-labs/skills/${sha}/src/${f}")
+            if [ "$code" = 404 ]; then
+              rm "gen/upstream/$f"
+              echo "removed $f (gone upstream)"
+            elif [ "$code" != 200 ]; then
+              echo "failed to fetch $f: HTTP $code" >&2
+              exit 1
+            fi
+          done
+          echo "${{ steps.upstream.outputs.short }}" > gen/upstream/PIN
+
+      - name: regenerate agent table
+        if: steps.pin.outputs.changed == 'true'
+        run: |
+          go run gen/gen_agents.go
+          go build ./...
+          go test -race ./internal/agents/ ./internal/cli/
+
+      - name: open PR
+        if: steps.pin.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          branch="chore/upstream-pin-${{ steps.upstream.outputs.short }}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add gen/upstream internal/agents
+          if git diff --cached --quiet; then
+            echo "vendored content identical; nothing to PR"
+            exit 0
+          fi
+          git commit -m "chore(gen): bump vendored upstream to ${{ steps.upstream.outputs.short }}
+
+          - gen/upstream: re-vendored src/*.ts from vercel-labs/skills @ ${{ steps.upstream.outputs.sha }}
+          - PIN: ${{ steps.pin.outputs.pinned }} -> ${{ steps.upstream.outputs.short }}
+          - internal/agents/table.go: regenerated from the new agents.ts"
+          git push -u origin "$branch"
+          gh pr create \
+            --title "chore(gen): bump vendored upstream to ${{ steps.upstream.outputs.short }}" \
+            --body "Daily upstream watch found changes in vercel-labs/skills.
+
+          - Pin: \`${{ steps.pin.outputs.pinned }}\` → \`${{ steps.upstream.outputs.short }}\`
+          - Vendored sources re-fetched; agent table regenerated; \`go build\` + targeted tests ran in the workflow
+
+          Review the diff, then merge to move the pin. The pin moves only through this reviewed PR (SPEC.md M8)." \
+            --base main --head "$branch"
