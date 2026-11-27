@@ -38,61 +38,126 @@ type addOptions struct {
 }
 
 // parseAddArgs parses argv for `add`. Exit-2 errors carry their message.
+// Mirrors upstream cli-args.ts: boolean switches reject `--switch=value`,
+// short switches group (`-gy` = -g -y), value flags take `--flag value`,
+// `--flag=value`, or `-fvalue`.
 func parseAddArgs(argv []string) (*addOptions, error) {
 	o := &addOptions{}
+
+	longSwitches := map[string]*bool{
+		"--global": &o.global, "--yes": &o.yes, "--list": &o.list,
+		"--all": &o.all, "--json": &o.json, "--copy": &o.copy,
+		"--full-depth": &o.fullDepth,
+	}
+	shortSwitches := map[rune]*bool{'g': &o.global, 'y': &o.yes, 'l': &o.list}
+
+	// nextValue returns the value for a space-separated value flag.
+	nextValue := func(i *int, name string) (string, error) {
+		*i++
+		if *i >= len(argv) {
+			return "", fmt.Errorf("%s requires a value", name)
+		}
+		return argv[*i], nil
+	}
+
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
-		switch {
-		case arg == "-g" || arg == "--global":
-			o.global = true
-		case arg == "-y" || arg == "--yes":
-			o.yes = true
-		case arg == "-l" || arg == "--list":
-			o.list = true
-		case arg == "--all":
-			o.all = true
-		case arg == "--json":
-			o.json = true
-		case arg == "--copy":
-			o.copy = true
-		case arg == "--full-depth":
-			o.fullDepth = true
-		case arg == "--metadata":
-			return nil, errMetadata
-		case arg == "--subagent":
-			return nil, errSubagent
-		case arg == "-a" || arg == "--agent":
-			i++
-			if i >= len(argv) {
-				return nil, fmt.Errorf("%s requires a value", arg)
-			}
-			o.agents = append(o.agents, splitCSV(argv[i])...)
-		case strings.HasPrefix(arg, "--agent="):
-			o.agents = append(o.agents, splitCSV(strings.TrimPrefix(arg, "--agent="))...)
-		case arg == "-s" || arg == "--skill":
-			i++
-			if i >= len(argv) {
-				return nil, fmt.Errorf("%s requires a value", arg)
-			}
-			o.skills = append(o.skills, splitCSV(argv[i])...)
-		case strings.HasPrefix(arg, "--skill="):
-			o.skills = append(o.skills, splitCSV(strings.TrimPrefix(arg, "--skill="))...)
-		case arg == "--rename":
-			i++
-			if i >= len(argv) {
-				return nil, fmt.Errorf("--rename requires a value")
-			}
-			o.rename = argv[i]
-		case strings.HasPrefix(arg, "--rename="):
-			o.rename = strings.TrimPrefix(arg, "--rename=")
-		case strings.HasPrefix(arg, "-"):
-			return nil, fmt.Errorf("unknown flag %q", arg)
-		default:
-			if o.source != "" {
-				return nil, fmt.Errorf("unexpected extra argument %q", arg)
-			}
-			o.source = arg
+
+		// Long value flags.
+		if v, ok := strings.CutPrefix(arg, "--agent="); ok {
+			o.agents = append(o.agents, splitCSV(v)...)
+			continue
 		}
+		if v, ok := strings.CutPrefix(arg, "--skill="); ok {
+			o.skills = append(o.skills, splitCSV(v)...)
+			continue
+		}
+		if v, ok := strings.CutPrefix(arg, "--rename="); ok {
+			o.rename = v
+			continue
+		}
+		switch arg {
+		case "--agent":
+			v, err := nextValue(&i, arg)
+			if err != nil {
+				return nil, err
+			}
+			o.agents = append(o.agents, splitCSV(v)...)
+			continue
+		case "--skill":
+			v, err := nextValue(&i, arg)
+			if err != nil {
+				return nil, err
+			}
+			o.skills = append(o.skills, splitCSV(v)...)
+			continue
+		case "--rename":
+			v, err := nextValue(&i, arg)
+			if err != nil {
+				return nil, err
+			}
+			o.rename = v
+			continue
+		}
+
+		// Long switches: exact match only; --switch=value is an error.
+		if strings.HasPrefix(arg, "--") {
+			if arg == "--metadata" {
+				return nil, errMetadata
+			}
+			if arg == "--subagent" {
+				return nil, errSubagent
+			}
+			base, _, hasValue := strings.Cut(arg, "=")
+			target, isSwitch := longSwitches[base]
+			if isSwitch && hasValue {
+				return nil, fmt.Errorf("%s is a switch and takes no value", base)
+			}
+			if !isSwitch {
+				return nil, fmt.Errorf("unknown flag %q", arg)
+			}
+			*target = true
+			continue
+		}
+
+		// Short flags: grouped switches, or a value flag whose value is the
+		// rest of the group or the next argument.
+		if rest, ok := strings.CutPrefix(arg, "-"); ok && rest != "" {
+			runes := []rune(rest)
+			for j := 0; j < len(runes); j++ {
+				r := runes[j]
+				if target, isSwitch := shortSwitches[r]; isSwitch {
+					*target = true
+					continue
+				}
+				if r == 'a' || r == 's' {
+					var v string
+					var err error
+					if j+1 < len(runes) {
+						v = string(runes[j+1:])
+					} else {
+						v, err = nextValue(&i, "-"+string(r))
+					}
+					if err != nil {
+						return nil, err
+					}
+					if r == 'a' {
+						o.agents = append(o.agents, splitCSV(v)...)
+					} else {
+						o.skills = append(o.skills, splitCSV(v)...)
+					}
+					break
+				}
+				return nil, fmt.Errorf("unknown flag -%c", r)
+			}
+			continue
+		}
+
+		// Positional: the source string.
+		if o.source != "" {
+			return nil, fmt.Errorf("unexpected extra argument %q", arg)
+		}
+		o.source = arg
 	}
 	return o, nil
 }
@@ -302,6 +367,15 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 		return err
 	}
 
+	// Resolve target agents before taking the lockfile: the interactive
+	// picker writes lastSelectedAgents to the global lock and must not
+	// contend with our own held lock (non-blocking flock refuses the same
+	// process too).
+	targetAgents, err := resolveAgents(opts)
+	if err != nil {
+		return err
+	}
+
 	// Acquire the lockfile for the whole read-modify-write.
 	release, err := lock.Acquire(lp)
 	if err != nil {
@@ -333,11 +407,6 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 
 	name := skillDirName(root, opts.rename)
 
-	// Resolve target agents.
-	targetAgents, err := resolveAgents(opts)
-	if err != nil {
-		return err
-	}
 	if len(targetAgents) == 0 {
 		return errors.New("no agents selected")
 	}

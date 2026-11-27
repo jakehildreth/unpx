@@ -119,6 +119,9 @@ func saveSelectedAgents(selected []string) {
 	if err != nil {
 		return
 	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return
+	}
 	release, err := lock.Acquire(p)
 	if err != nil {
 		return
