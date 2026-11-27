@@ -83,6 +83,10 @@ func Main(argv []string, out, errOut io.Writer) int {
 		return runCheck(argv[1:], out, errOut)
 	case "list":
 		return runList(argv[1:], out, errOut)
+	case "find":
+		return runFind(argv[1:], out, errOut)
+	case "use":
+		return runUse(argv[1:], out, errOut)
 	case "init":
 		return runInit(argv[1:], out, errOut)
 	default:

@@ -124,9 +124,46 @@ Behavior notes:
   unpx currently follows the non-interactive auto-detect path
   unconditionally. Interactive picker tracked as a gap.
 
-## find / use
+## find (aliases `search`, `f`, `s`)
 
-Pending M5.
+| Flag | Status | Notes |
+|---|---|---|
+| `[query...]` positional | implemented | positionals join with spaces into the query |
+| `--owner` | implemented | lowercased, validated against GitHub owner pattern |
+
+Behavior notes:
+
+- Calls `GET <base>/api/search?q=...` where base is `SKILLS_API_URL` else
+  `https://skills.sh` (upstream SEARCH_API_BASE). 10s timeout (SPEC.md).
+- Failure behavior per SPEC.md: unreachable / 5xx / invalid JSON → clear
+  error, exit 1. Upstream swallows these into an empty list; unpx fails
+  loudly so "no skills found" is never a lie.
+- HTTP 200 with zero results → "no skills found", exit 0.
+- Upstream's partial-match fallback (retry with dropped terms) is not yet
+  implemented; tracked as a gap.
+
+## use
+
+| Flag | Status | Notes |
+|---|---|---|
+| `<source>` positional | implemented | GitHub, well-known, download, local paths |
+| `-h` | implemented | use-specific help |
+| `--full-depth` | accepted | recursive skill discovery is default in the local/download path; the GitHub archive path fetches the whole tree |
+| `-s` / `--skill` | implemented | selects one skill; `#ref@skill` fragment also works |
+| `-a` / `--agent` | implemented | claude-code, codex, sarvam-code only (upstream USE_AGENT_CONFIGS) |
+
+Behavior notes:
+
+- Fetches via the shared HTTP fetchers to a temp dir (upstream clones with
+  git; identical on-disk result, Decision 6).
+- Prompt is byte-compatible with upstream `buildUsePrompt`; fixture test
+  `TestBuildUsePrompt` pins both the plain and support-files forms.
+- With no `--agent` the prompt goes to stdout (upstream
+  `process.stdout.write(prompt)`), so `unpx skills use … \| claude` works.
+- The agent launches interactively with the prompt as an argument; the
+  agent's exit code propagates (stub-binary test exits 42).
+- Missing agent binary → "not found" error naming the binary, exit 1.
+- Temp dir cleanup on success, error, and SIGINT (signal handler).
 
 ## import
 
