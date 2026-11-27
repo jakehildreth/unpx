@@ -51,6 +51,19 @@ func Main(argv []string, out, errOut io.Writer) int {
 		cmd = canonical
 	}
 
+	// Subcommand --help / -h short-circuits before dispatch so that e.g.
+	// `unpx skills update --help` prints help instead of running the update
+	// flow (upstream cli.ts @ 57217cf pre-dispatch check).
+	if cmd != "--help" && cmd != "-h" && cmd != "--version" && cmd != "-v" &&
+		containsHelpFlag(argv[1:]) {
+		if cmd == "remove" {
+			_, _ = fmt.Fprint(out, removeHelp)
+		} else {
+			_, _ = fmt.Fprint(out, skillsHelp)
+		}
+		return ExitOK
+	}
+
 	switch cmd {
 	case "--help", "-h", "help":
 		_, _ = fmt.Fprint(out, skillsHelp)
@@ -91,6 +104,36 @@ Commands:
   help      Show this help
   version   Show the version
 `
+
+// removeHelp mirrors upstream showRemoveHelp (cli.ts @ 57217cf).
+const removeHelp = `Usage: unpx skills remove [skills...] [options]
+
+Description:
+  Remove installed skills from agents. If no skill names are provided,
+  an interactive selection menu will be shown.
+
+Arguments:
+  skills            Optional skill names to remove (space-separated)
+
+Options:
+  -g, --global       Remove from global scope (~/) instead of project scope
+  -a, --agent        Remove from specific agents (omit to clean all agent links)
+  -s, --skill        Specify skills to remove (use '*' for all skills)
+  -y, --yes          Skip confirmation prompts
+  --all              Remove every installed skill (-y implied). Do not combine with named skills.
+
+Discover more skills at https://skills.sh/
+`
+
+// containsHelpFlag reports whether argv includes --help or -h.
+func containsHelpFlag(argv []string) bool {
+	for _, a := range argv {
+		if a == "--help" || a == "-h" {
+			return true
+		}
+	}
+	return false
+}
 
 // getenv reads an environment variable (seam for tests).
 var getenv = os.Getenv
