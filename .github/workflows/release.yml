@@ -1,0 +1,92 @@
+name: release
+
+on:
+  push:
+    tags:
+      - '2*' # CalVer yyyy.M.dHHmm
+
+permissions:
+  contents: write
+  id-token: write # artifact attestation
+  attestations: write
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        target:
+          - { goos: windows, goarch: amd64, ext: .exe }
+          - { goos: windows, goarch: arm64, ext: .exe }
+          - { goos: darwin, goarch: amd64, ext: "" }
+          - { goos: darwin, goarch: arm64, ext: "" }
+          - { goos: linux, goarch: amd64, ext: "" }
+          - { goos: linux, goarch: arm64, ext: "" }
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: build
+        env:
+          GOOS: ${{ matrix.target.goos }}
+          GOARCH: ${{ matrix.target.goarch }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          out="unpx-${{ matrix.target.goos }}-${{ matrix.target.goarch }}${{ matrix.target.ext }}"
+          CGO_ENABLED=0 go build -trimpath \
+            -ldflags "-s -w -X main.version=${TAG}" \
+            -o "$out" ./cmd/unpx
+
+      - name: checksum
+        env:
+          GOOS: ${{ matrix.target.goos }}
+          GOARCH: ${{ matrix.target.goarch }}
+        run: |
+          out="unpx-${{ matrix.target.goos }}-${{ matrix.target.goarch }}${{ matrix.target.ext }}"
+          shasum -a 256 "$out" > "$out.sha256"
+
+      - name: attest
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: unpx-${{ matrix.target.goos }}-${{ matrix.target.goarch }}${{ matrix.target.ext }}
+
+      - name: upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: unpx-${{ matrix.target.goos }}-${{ matrix.target.goarch }}
+          path: |
+            unpx-${{ matrix.target.goos }}-${{ matrix.target.goarch }}${{ matrix.target.ext }}
+            unpx-${{ matrix.target.goos }}-${{ matrix.target.goarch }}${{ matrix.target.ext }}.sha256
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: unpx-*
+          merge-multiple: true
+
+      - name: install scripts
+        run: |
+          cp install.sh install.ps1 .
+          ls -la
+
+      - name: combined checksums
+        run: cat *.sha256 > checksums.txt
+
+      - name: create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release create "${{ github.ref_name }}" \
+            --title "unpx ${{ github.ref_name }}" \
+            --generate-notes \
+            unpx-* checksums.txt install.sh install.ps1
