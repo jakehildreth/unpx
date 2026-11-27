@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 	"unpx/internal/agents"
+	"unpx/internal/lock"
 	"unpx/internal/prompt"
 )
 
@@ -62,7 +63,73 @@ func resolveAgents(opts *addOptions) ([]string, error) {
 	for _, name := range names {
 		optsList = append(optsList, agentOption(name, opts.global))
 	}
-	return prompt.NewPicker().MultiSelect("Which agents do you want to install to?", optsList)
+	selected, err := prompt.NewPicker().MultiSelectPreselected("Which agents do you want to install to?", optsList, initialAgentSelection(optsList))
+	if err != nil {
+		return nil, err
+	}
+	saveSelectedAgents(selected) // upstream: remember for the next run
+	return selected, nil
+}
+
+// defaultAgents is upstream's fallback preselection (add.ts @ 57217cf).
+var defaultAgents = []string{"claude-code", "opencode", "codex", "grok"}
+
+// initialAgentSelection mirrors upstream: the last selection from the unpx
+// global lock when its agents are still valid, else the default set filtered
+// to agents on offer.
+func initialAgentSelection(optsList []prompt.Option) []string {
+	valid := map[string]bool{}
+	for _, o := range optsList {
+		valid[o.Value] = true
+	}
+	filter := func(candidates []string) []string {
+		var out []string
+		for _, c := range candidates {
+			if valid[c] {
+				out = append(out, c)
+			}
+		}
+		return out
+	}
+	if last := filter(lastSelectedAgents()); len(last) > 0 {
+		return last
+	}
+	return filter(defaultAgents)
+}
+
+// lastSelectedAgents reads the remembered selection from the unpx global
+// lock. Any error (missing file, unreadable) means no memory.
+func lastSelectedAgents() []string {
+	p, err := lockPath(true)
+	if err != nil {
+		return nil
+	}
+	lk, err := lock.Read(p)
+	if err != nil {
+		return nil
+	}
+	return lk.LastSelectedAgents
+}
+
+// saveSelectedAgents persists the picker's result to the unpx global lock
+// (upstream saveSelectedAgents). Best-effort: errors are ignored, matching
+// upstream's silent catch.
+func saveSelectedAgents(selected []string) {
+	p, err := lockPath(true)
+	if err != nil {
+		return
+	}
+	release, err := lock.Acquire(p)
+	if err != nil {
+		return
+	}
+	defer release()
+	lk, err := lock.Read(p)
+	if err != nil {
+		return
+	}
+	lk.LastSelectedAgents = selected
+	_ = lock.Write(p, lk)
 }
 
 // agentOption builds the picker row for one agent.

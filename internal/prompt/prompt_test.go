@@ -102,3 +102,27 @@ func TestMultiSelect(t *testing.T) {
 		t.Errorf("selected %v, want [claude-code]", result)
 	}
 }
+
+// TestMultiSelectPreselected verifies preselected options start toggled on
+// (upstream add.ts: lastSelectedAgents, else the default set) and Enter
+// accepts them without any toggling.
+func TestMultiSelectPreselected(t *testing.T) {
+	p := NewPicker()
+	var result []string
+	tm := teatest.NewTestModel(t,
+		newMultiSelectModelPreselected(p, "Which agents do you want to install to?", []Option{
+			{Value: "crush", Label: "Crush", Hint: ".config/crush/skills"},
+			{Value: "github-copilot", Label: "GitHub Copilot", Hint: ".copilot/skills"},
+			{Value: "claude-code", Label: "Claude Code", Hint: ".claude/skills"},
+		}, []string{"crush", "github-copilot"}, &result),
+		teatest.WithInitialTermSize(300, 100),
+	)
+	teatest.WaitFor(t, tm.Output(), func(bts []byte) bool {
+		return strings.Contains(string(bts), "Which agents")
+	}, teatest.WithDuration(3*time.Second))
+	tm.Send(tea.KeyMsg{Type: tea.KeyEnter}) // accept the preselection
+	_ = tm.Quit()
+	if len(result) != 2 || result[0] != "crush" || result[1] != "github-copilot" {
+		t.Errorf("selected %v, want [crush github-copilot]", result)
+	}
+}

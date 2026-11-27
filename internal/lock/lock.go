@@ -48,6 +48,10 @@ type Entry struct {
 type File struct {
 	Version int              `json:"version"`
 	Skills  map[string]Entry `json:"skills"`
+	// LastSelectedAgents remembers the add picker's selection for the next
+	// run (upstream lastSelectedAgents). Global lock only; harmless in the
+	// project lock.
+	LastSelectedAgents []string `json:"lastSelectedAgents,omitempty"`
 }
 
 // GlobalLockPath resolves the global lock path per the spec: under
