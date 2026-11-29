@@ -51,4 +51,27 @@ fi
 mkdir -p "$BIN_DIR"
 install -m 0755 "${tmp}/unpx" "${BIN_DIR}/unpx"
 printf 'installed %s\n' "${BIN_DIR}/unpx"
+
+# Ensure BIN_DIR is on PATH: profile entry for future shells plus a hint for
+# the current one.
+case ":$PATH:" in
+    *":$BIN_DIR:"*) on_path=1 ;;
+    *) on_path=0 ;;
+esac
+if [ "$on_path" -eq 0 ]; then
+    shell_name=$(basename "${SHELL:-sh}")
+    case "$shell_name" in
+        zsh)  profile="$HOME/.zprofile" ;;
+        bash)
+            if [ -f "$HOME/.bash_profile" ]; then profile="$HOME/.bash_profile"
+            else profile="$HOME/.bashrc"; fi ;;
+        *)    profile="$HOME/.profile" ;;
+    esac
+    line="export PATH=\"\$PATH:$BIN_DIR\""
+    if [ ! -f "$profile" ] || ! grep -qF "$BIN_DIR" "$profile"; then
+        printf '\n# unpx\n%s\n' "$line" >> "$profile"
+        printf 'added %s to PATH in %s\n' "$BIN_DIR" "$profile"
+    fi
+    printf 'restart your shell or run: export PATH="$PATH:%s"\n' "$BIN_DIR"
+fi
 printf 'verify: gh attestation verify %s --repo %s\n' "${BIN_DIR}/unpx" "$REPO"

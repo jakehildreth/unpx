@@ -48,6 +48,16 @@ try {
     New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
     Copy-Item (Join-Path $Tmp 'unpx.exe') (Join-Path $BinDir 'unpx.exe') -Force
     Write-Host "installed $(Join-Path $BinDir 'unpx.exe')"
+
+    # Persist BinDir on the user PATH and update this session.
+    $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+    if (-not (($UserPath -split ';') -contains $BinDir)) {
+        [Environment]::SetEnvironmentVariable('Path', "$UserPath;$BinDir", 'User')
+        Write-Host "added $BinDir to the user PATH (new terminals pick it up)"
+    }
+    if (-not (($env:Path -split ';') -contains $BinDir)) {
+        $env:Path = "$env:Path;$BinDir"
+    }
     Write-Host "verify: gh attestation verify $(Join-Path $BinDir 'unpx.exe') --repo $Repo"
 } finally {
     Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
