@@ -74,11 +74,6 @@ jobs:
           pattern: unpx-*
           merge-multiple: true
 
-      - name: install scripts
-        run: |
-          cp install.sh install.ps1 .
-          ls -la
-
       - name: combined checksums
         run: cat *.sha256 > checksums.txt
 
