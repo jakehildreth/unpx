@@ -1,5 +1,7 @@
 # unpx
 
+![unpx wordmark](docs/wordmark.png)
+
 A standalone, cross-platform replacement for `npx skills` ([vercel-labs/skills](https://github.com/vercel-labs/skills)). Single Go binary. No Node, no npm, no `git` needed for the common path.
 
 The only change to any upstream example: replace `npx` with `unpx`.
