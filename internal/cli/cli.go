@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+
+	"golang.org/x/term"
 )
 
 // Exit codes per SPEC.md.
@@ -44,6 +46,12 @@ func Main(argv []string, out, errOut io.Writer) int {
 	if len(argv) == 0 {
 		_, _ = fmt.Fprintln(errOut, "missing command: usage is unpx skills <command>")
 		return ExitUsage
+	}
+
+	// Logo on every interactive run; suppressed when output is piped so
+	// machine-readable output (e.g. list --json) stays clean.
+	if f, ok := out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		printLogo(out)
 	}
 
 	cmd := argv[0]
@@ -103,7 +111,7 @@ var versionString = func() string { return "dev" }
 // SetVersion wires the injected build version into the subcommand form.
 func SetVersion(v string) { versionString = func() string { return v } }
 
-const skillsHelp = `unpx skills — manage agent skills without Node.js
+const skillsHelp = `      agent skills without Node.js
 
 Usage: unpx skills <command> [flags]
 
