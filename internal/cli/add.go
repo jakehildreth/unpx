@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unpx/internal/agents"
 	"unpx/internal/fetch"
 	"unpx/internal/link"
 	"unpx/internal/lock"
@@ -26,6 +27,7 @@ import (
 type addOptions struct {
 	source    string   // positional source string
 	global    bool     // -g/--global
+	globalSet bool     // -g/--global was passed (upstream: global === undefined gates the scope prompt)
 	yes       bool     // -y/--yes
 	list      bool     // -l/--list
 	all       bool     // --all
@@ -117,6 +119,9 @@ func parseAddArgs(argv []string) (*addOptions, error) {
 				return nil, fmt.Errorf("unknown flag %q", arg)
 			}
 			*target = true
+			if base == "--global" {
+				o.globalSet = true
+			}
 			continue
 		}
 
@@ -128,6 +133,9 @@ func parseAddArgs(argv []string) (*addOptions, error) {
 				r := runes[j]
 				if target, isSwitch := shortSwitches[r]; isSwitch {
 					*target = true
+					if r == 'g' {
+						o.globalSet = true
+					}
 					continue
 				}
 				if r == 'a' || r == 's' {
@@ -358,17 +366,6 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 		defer func() { _ = os.RemoveAll(fs.result.TempDir) }()
 	}
 
-	storeDir, err := canonicalSkillsDir(opts.global)
-	if err != nil {
-		return err
-	}
-	lp, err := lockPath(opts.global)
-	if err != nil {
-		return err
-	}
-	if err := os.MkdirAll(filepath.Dir(lp), 0o755); err != nil {
-		return err
-	}
 	// The skill root: for archives, the subpath inside the extracted repo.
 	root := ""
 	if fs.result != nil {
@@ -402,6 +399,37 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 	}
 	targetAgents, err := resolveAgents(opts)
 	if err != nil {
+		return err
+	}
+
+	// Installation scope prompt (upstream add.ts): only when -g was not
+	// passed, -y was not passed, and some selected agent supports global.
+	if !opts.globalSet && !opts.yes {
+		supportsGlobal := false
+		for _, a := range targetAgents {
+			if agents.Table[a].GlobalSkillsDir != "" {
+				supportsGlobal = true
+				break
+			}
+		}
+		if supportsGlobal {
+			global, err := prompt.NewPicker().SelectScope()
+			if err != nil {
+				return err
+			}
+			opts.global = global
+		}
+	}
+
+	storeDir, err := canonicalSkillsDir(opts.global)
+	if err != nil {
+		return err
+	}
+	lp, err := lockPath(opts.global)
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(lp), 0o755); err != nil {
 		return err
 	}
 
