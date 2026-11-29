@@ -35,6 +35,7 @@ func TestAddMultiSkillWithYes(t *testing.T) {
 	src := setupMultiSkillSource(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows: os.UserHomeDir prefers USERPROFILE
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
 	proj := t.TempDir()
 	chdir(t, proj)
@@ -60,6 +61,7 @@ func TestAddMultiSkillSelectFlag(t *testing.T) {
 	src := setupMultiSkillSource(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows: os.UserHomeDir prefers USERPROFILE
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
 	proj := t.TempDir()
 	chdir(t, proj)
@@ -82,6 +84,7 @@ func TestAddMultiSkillUnknownSelect(t *testing.T) {
 	src := setupMultiSkillSource(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows: os.UserHomeDir prefers USERPROFILE
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
 	proj := t.TempDir()
 	chdir(t, proj)
@@ -114,6 +117,7 @@ func TestAddMultiSkillNested(t *testing.T) {
 
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows: os.UserHomeDir prefers USERPROFILE
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
 	proj := t.TempDir()
 	chdir(t, proj)

@@ -56,6 +56,7 @@ func isolateGlobal(t *testing.T) {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows: os.UserHomeDir prefers USERPROFILE
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
 }
 
@@ -139,6 +140,7 @@ func TestImportGlobalV3(t *testing.T) {
 	fix := fixtureSrc(t, "global-v3.skill-lock.json")
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home) // Windows: os.UserHomeDir prefers USERPROFILE
 	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
 
 	upDir := filepath.Join(home, "xdg", "skills")

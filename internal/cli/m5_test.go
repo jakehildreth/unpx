@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -202,6 +203,9 @@ func TestUseMissingAgentBinary(t *testing.T) {
 // TestUseStubAgentExitCode verifies the agent's exit code propagates and
 // the prompt arrives as an argument. Uses a stub agent binary on PATH.
 func TestUseStubAgentExitCode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stub agent is a #!/bin/sh script; no shell on Windows")
+	}
 	dir := t.TempDir()
 	skill := filepath.Join(dir, "pdf")
 	if err := os.MkdirAll(skill, 0o755); err != nil {

@@ -1,6 +1,6 @@
-// Package cli: logo.go holds the generated Pixquare wordmark. Code generated
-// from unpx-skills.px (Pixquare, 40x7); output verified byte-identical to
-// px2go render.Render truecolor output. DO NOT EDIT.
+// Package cli logo wordmark: generated from unpx-skills.px (Pixquare, 40x7);
+// output verified byte-identical to px2go render.Render truecolor output.
+// DO NOT EDIT.
 package cli
 
 import (
