@@ -1,6 +1,7 @@
 package lock
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -82,6 +83,37 @@ func TestRoundTrip(t *testing.T) {
 		if got.Source != e.Source || got.Mode != e.Mode || got.ComputedHash != e.ComputedHash {
 			t.Errorf("skill %q changed: %+v", name, got)
 		}
+	}
+}
+
+// TestLastSelectedAgentsRoundTrip is the regression test for the picker
+// memory bug: marshalSorted hand-writes the JSON and must emit
+// lastSelectedAgents, or the add picker's saved selection silently
+// vanishes on write.
+func TestLastSelectedAgentsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, ".unpx-lock.json")
+	in := &File{
+		Version:            1,
+		Skills:             map[string]Entry{},
+		LastSelectedAgents: []string{"crush", "github-copilot"},
+	}
+	if err := Write(path, in); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Contains(data, []byte("lastSelectedAgents")) {
+		t.Fatalf("written lock missing lastSelectedAgents: %s", data)
+	}
+	out, err := Read(path)
+	if err != nil {
+		t.Fatalf("Read: %v", err)
+	}
+	if len(out.LastSelectedAgents) != 2 || out.LastSelectedAgents[0] != "crush" {
+		t.Errorf("LastSelectedAgents = %v", out.LastSelectedAgents)
 	}
 }
 

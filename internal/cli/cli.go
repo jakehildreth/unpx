@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"io"
 	"os"
+
+	"golang.org/x/term"
 )
 
 // Exit codes per SPEC.md.
@@ -46,9 +48,28 @@ func Main(argv []string, out, errOut io.Writer) int {
 		return ExitUsage
 	}
 
+	// Logo on every interactive run; suppressed when output is piped so
+	// machine-readable output (e.g. list --json) stays clean.
+	if f, ok := out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+		printLogo(out)
+	}
+
 	cmd := argv[0]
 	if canonical, ok := aliases[cmd]; ok {
 		cmd = canonical
+	}
+
+	// Subcommand --help / -h short-circuits before dispatch so that e.g.
+	// `unpx skills update --help` prints help instead of running the update
+	// flow (upstream cli.ts @ 57217cf pre-dispatch check).
+	if cmd != "--help" && cmd != "-h" && cmd != "--version" && cmd != "-v" &&
+		containsHelpFlag(argv[1:]) {
+		if cmd == "remove" {
+			_, _ = fmt.Fprint(out, removeHelp)
+		} else {
+			_, _ = fmt.Fprint(out, skillsHelp)
+		}
+		return ExitOK
 	}
 
 	switch cmd {
@@ -62,6 +83,22 @@ func Main(argv []string, out, errOut io.Writer) int {
 		return ExitOK
 	case "add":
 		return runAdd(argv[1:], out, errOut)
+	case "remove":
+		return runRemove(argv[1:], out, errOut)
+	case "update":
+		return runUpdate(argv[1:], out, errOut)
+	case "check":
+		return runCheck(argv[1:], out, errOut)
+	case "list":
+		return runList(argv[1:], out, errOut)
+	case "find":
+		return runFind(argv[1:], out, errOut)
+	case "use":
+		return runUse(argv[1:], out, errOut)
+	case "init":
+		return runInit(argv[1:], out, errOut)
+	case "import":
+		return runImport(argv[1:], out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q: usage is unpx skills <command>\n", cmd)
 		return ExitUsage
@@ -74,7 +111,7 @@ var versionString = func() string { return "dev" }
 // SetVersion wires the injected build version into the subcommand form.
 func SetVersion(v string) { versionString = func() string { return v } }
 
-const skillsHelp = `unpx skills — manage agent skills without Node.js
+const skillsHelp = `      agent skills without Node.js
 
 Usage: unpx skills <command> [flags]
 
@@ -91,6 +128,36 @@ Commands:
   help      Show this help
   version   Show the version
 `
+
+// removeHelp mirrors upstream showRemoveHelp (cli.ts @ 57217cf).
+const removeHelp = `Usage: unpx skills remove [skills...] [options]
+
+Description:
+  Remove installed skills from agents. If no skill names are provided,
+  an interactive selection menu will be shown.
+
+Arguments:
+  skills            Optional skill names to remove (space-separated)
+
+Options:
+  -g, --global       Remove from global scope (~/) instead of project scope
+  -a, --agent        Remove from specific agents (omit to clean all agent links)
+  -s, --skill        Specify skills to remove (use '*' for all skills)
+  -y, --yes          Skip confirmation prompts
+  --all              Remove every installed skill (-y implied). Do not combine with named skills.
+
+Discover more skills at https://skills.sh/
+`
+
+// containsHelpFlag reports whether argv includes --help or -h.
+func containsHelpFlag(argv []string) bool {
+	for _, a := range argv {
+		if a == "--help" || a == "-h" {
+			return true
+		}
+	}
+	return false
+}
 
 // getenv reads an environment variable (seam for tests).
 var getenv = os.Getenv

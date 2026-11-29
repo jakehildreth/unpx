@@ -48,6 +48,10 @@ type Entry struct {
 type File struct {
 	Version int              `json:"version"`
 	Skills  map[string]Entry `json:"skills"`
+	// LastSelectedAgents remembers the add picker's selection for the next
+	// run (upstream lastSelectedAgents). Global lock only; harmless in the
+	// project lock.
+	LastSelectedAgents []string `json:"lastSelectedAgents,omitempty"`
 }
 
 // GlobalLockPath resolves the global lock path per the spec: under
@@ -152,7 +156,15 @@ func marshalSorted(f *File) ([]byte, error) {
 		}
 		fmt.Fprintf(&buf, "\n    %s: %s", goJSONString(name), entryJSON)
 	}
-	buf.WriteString("\n  }\n}\n")
+	buf.WriteString("\n  }")
+	if len(f.LastSelectedAgents) > 0 {
+		agentsJSON, err := json.Marshal(f.LastSelectedAgents)
+		if err != nil {
+			return nil, err
+		}
+		fmt.Fprintf(&buf, ",\n  \"lastSelectedAgents\": %s", agentsJSON)
+	}
+	buf.WriteString("\n}\n")
 	return buf.Bytes(), nil
 }
 

@@ -6,7 +6,25 @@ The only change to any upstream example: replace `npx` with `unpx`.
 
 ## Install
 
-Install scripts and attestable releases land with M7. For now, build from source:
+```sh
+# macOS / Linux
+curl -fsSL https://github.com/jakehildreth/unpx/releases/latest/download/install.sh | sh
+```
+
+```powershell
+# Windows
+irm https://github.com/jakehildreth/unpx/releases/latest/download/install.ps1 | iex
+```
+
+Both scripts download the right binary, verify its SHA-256 against the release `checksums.txt` with built-in tools, and install it.
+
+Every release binary carries a GitHub artifact attestation. Verify provenance after install:
+
+```sh
+gh attestation verify ~/.local/bin/unpx --repo jakehildreth/unpx
+```
+
+Or build from source:
 
 ```sh
 go build ./cmd/unpx

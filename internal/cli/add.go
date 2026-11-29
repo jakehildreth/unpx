@@ -38,61 +38,126 @@ type addOptions struct {
 }
 
 // parseAddArgs parses argv for `add`. Exit-2 errors carry their message.
+// Mirrors upstream cli-args.ts: boolean switches reject `--switch=value`,
+// short switches group (`-gy` = -g -y), value flags take `--flag value`,
+// `--flag=value`, or `-fvalue`.
 func parseAddArgs(argv []string) (*addOptions, error) {
 	o := &addOptions{}
+
+	longSwitches := map[string]*bool{
+		"--global": &o.global, "--yes": &o.yes, "--list": &o.list,
+		"--all": &o.all, "--json": &o.json, "--copy": &o.copy,
+		"--full-depth": &o.fullDepth,
+	}
+	shortSwitches := map[rune]*bool{'g': &o.global, 'y': &o.yes, 'l': &o.list}
+
+	// nextValue returns the value for a space-separated value flag.
+	nextValue := func(i *int, name string) (string, error) {
+		*i++
+		if *i >= len(argv) {
+			return "", fmt.Errorf("%s requires a value", name)
+		}
+		return argv[*i], nil
+	}
+
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
-		switch {
-		case arg == "-g" || arg == "--global":
-			o.global = true
-		case arg == "-y" || arg == "--yes":
-			o.yes = true
-		case arg == "-l" || arg == "--list":
-			o.list = true
-		case arg == "--all":
-			o.all = true
-		case arg == "--json":
-			o.json = true
-		case arg == "--copy":
-			o.copy = true
-		case arg == "--full-depth":
-			o.fullDepth = true
-		case arg == "--metadata":
-			return nil, errMetadata
-		case arg == "--subagent":
-			return nil, errSubagent
-		case arg == "-a" || arg == "--agent":
-			i++
-			if i >= len(argv) {
-				return nil, fmt.Errorf("%s requires a value", arg)
-			}
-			o.agents = append(o.agents, splitCSV(argv[i])...)
-		case strings.HasPrefix(arg, "--agent="):
-			o.agents = append(o.agents, splitCSV(strings.TrimPrefix(arg, "--agent="))...)
-		case arg == "-s" || arg == "--skill":
-			i++
-			if i >= len(argv) {
-				return nil, fmt.Errorf("%s requires a value", arg)
-			}
-			o.skills = append(o.skills, splitCSV(argv[i])...)
-		case strings.HasPrefix(arg, "--skill="):
-			o.skills = append(o.skills, splitCSV(strings.TrimPrefix(arg, "--skill="))...)
-		case arg == "--rename":
-			i++
-			if i >= len(argv) {
-				return nil, fmt.Errorf("--rename requires a value")
-			}
-			o.rename = argv[i]
-		case strings.HasPrefix(arg, "--rename="):
-			o.rename = strings.TrimPrefix(arg, "--rename=")
-		case strings.HasPrefix(arg, "-"):
-			return nil, fmt.Errorf("unknown flag %q", arg)
-		default:
-			if o.source != "" {
-				return nil, fmt.Errorf("unexpected extra argument %q", arg)
-			}
-			o.source = arg
+
+		// Long value flags.
+		if v, ok := strings.CutPrefix(arg, "--agent="); ok {
+			o.agents = append(o.agents, splitCSV(v)...)
+			continue
 		}
+		if v, ok := strings.CutPrefix(arg, "--skill="); ok {
+			o.skills = append(o.skills, splitCSV(v)...)
+			continue
+		}
+		if v, ok := strings.CutPrefix(arg, "--rename="); ok {
+			o.rename = v
+			continue
+		}
+		switch arg {
+		case "--agent":
+			v, err := nextValue(&i, arg)
+			if err != nil {
+				return nil, err
+			}
+			o.agents = append(o.agents, splitCSV(v)...)
+			continue
+		case "--skill":
+			v, err := nextValue(&i, arg)
+			if err != nil {
+				return nil, err
+			}
+			o.skills = append(o.skills, splitCSV(v)...)
+			continue
+		case "--rename":
+			v, err := nextValue(&i, arg)
+			if err != nil {
+				return nil, err
+			}
+			o.rename = v
+			continue
+		}
+
+		// Long switches: exact match only; --switch=value is an error.
+		if strings.HasPrefix(arg, "--") {
+			if arg == "--metadata" {
+				return nil, errMetadata
+			}
+			if arg == "--subagent" {
+				return nil, errSubagent
+			}
+			base, _, hasValue := strings.Cut(arg, "=")
+			target, isSwitch := longSwitches[base]
+			if isSwitch && hasValue {
+				return nil, fmt.Errorf("%s is a switch and takes no value", base)
+			}
+			if !isSwitch {
+				return nil, fmt.Errorf("unknown flag %q", arg)
+			}
+			*target = true
+			continue
+		}
+
+		// Short flags: grouped switches, or a value flag whose value is the
+		// rest of the group or the next argument.
+		if rest, ok := strings.CutPrefix(arg, "-"); ok && rest != "" {
+			runes := []rune(rest)
+			for j := 0; j < len(runes); j++ {
+				r := runes[j]
+				if target, isSwitch := shortSwitches[r]; isSwitch {
+					*target = true
+					continue
+				}
+				if r == 'a' || r == 's' {
+					var v string
+					var err error
+					if j+1 < len(runes) {
+						v = string(runes[j+1:])
+					} else {
+						v, err = nextValue(&i, "-"+string(r))
+					}
+					if err != nil {
+						return nil, err
+					}
+					if r == 'a' {
+						o.agents = append(o.agents, splitCSV(v)...)
+					} else {
+						o.skills = append(o.skills, splitCSV(v)...)
+					}
+					break
+				}
+				return nil, fmt.Errorf("unknown flag -%c", r)
+			}
+			continue
+		}
+
+		// Positional: the source string.
+		if o.source != "" {
+			return nil, fmt.Errorf("unexpected extra argument %q", arg)
+		}
+		o.source = arg
 	}
 	return o, nil
 }
@@ -301,19 +366,9 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 	if err != nil {
 		return err
 	}
-
-	// Acquire the lockfile for the whole read-modify-write.
-	release, err := lock.Acquire(lp)
-	if err != nil {
+	if err := os.MkdirAll(filepath.Dir(lp), 0o755); err != nil {
 		return err
 	}
-	defer release()
-
-	lk, err := lock.Read(lp)
-	if err != nil {
-		return err
-	}
-
 	// The skill root: for archives, the subpath inside the extracted repo.
 	root := ""
 	if fs.result != nil {
@@ -331,13 +386,132 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 		}
 	}
 
-	name := skillDirName(root, opts.rename)
+	// Discover skills in the source (upstream discoverSkills): every dir
+	// with a SKILL.md, at any depth (skills/<name>/, nested groups, …).
+	skillDirs := discoverSkillDirs(root)
+	if len(skillDirs) == 0 {
+		return fmt.Errorf("no SKILL.md found in source")
+	}
 
-	// Resolve target agents.
+	// Picker order matches upstream: skills first, then agents. Both run
+	// before the lockfile so their lock writes (lastSelectedAgents) can't
+	// deadlock against our own held flock.
+	selected, err := selectSkillsToInstall(skillDirs, opts)
+	if err != nil {
+		return err
+	}
 	targetAgents, err := resolveAgents(opts)
 	if err != nil {
 		return err
 	}
+
+	// Acquire the lockfile for the whole read-modify-write.
+	release, err := lock.Acquire(lp)
+	if err != nil {
+		return err
+	}
+	defer release()
+
+	lk, err := lock.Read(lp)
+	if err != nil {
+		return err
+	}
+
+	for _, dir := range selected {
+		if err := installOne(dir, fs, opts, targetAgents, lk, storeDir, lp, out); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// discoverSkillDirs returns every directory under root holding a SKILL.md,
+// at any depth, sorted for deterministic output (upstream discoverSkills
+// with full-depth search).
+func discoverSkillDirs(root string) []string {
+	var dirs []string
+	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return nil // skip unreadable subtrees
+		}
+		if d.IsDir() {
+			if strings.HasPrefix(d.Name(), ".") && path != root {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() == "SKILL.md" {
+			dirs = append(dirs, filepath.Dir(path))
+		}
+		return nil
+	})
+	sort.Strings(dirs)
+	return dirs
+}
+
+// skillDisplayName returns the picker/lock name for a skill dir: the
+// frontmatter name, else the directory base name.
+func skillDisplayName(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+	if err != nil {
+		return filepath.Base(dir)
+	}
+	if name, _ := parseFrontmatterName(string(data)); name != "" {
+		return name
+	}
+	return filepath.Base(dir)
+}
+
+// selectSkillsToInstall picks skills per flags: -s/--skill selects by name
+// (repeatable, comma-separated); -y installs everything; otherwise the
+// searchable picker (upstream searchMultiselect with selectAll).
+func selectSkillsToInstall(dirs []string, opts *addOptions) ([]string, error) {
+	byName := map[string]string{}
+	names := make([]string, 0, len(dirs))
+	for _, d := range dirs {
+		n := skillDisplayName(d)
+		byName[n] = d
+		names = append(names, n)
+	}
+
+	if len(opts.skills) > 0 {
+		var out []string
+		for _, want := range opts.skills {
+			d, ok := byName[want]
+			if !ok {
+				return nil, fmt.Errorf("skill %q not found in source", want)
+			}
+			out = append(out, d)
+		}
+		return out, nil
+	}
+	if len(dirs) == 1 || opts.yes {
+		return dirs, nil
+	}
+
+	optsList := make([]prompt.Option, 0, len(dirs))
+	for _, n := range names {
+		optsList = append(optsList, prompt.Option{Value: n, Label: n})
+	}
+	selected, err := prompt.NewPicker().MultiSelect("Select skills to install", optsList)
+	if err != nil {
+		return nil, err
+	}
+	if len(selected) == 0 {
+		return nil, errors.New("no skills selected")
+	}
+	out := make([]string, 0, len(selected))
+	for _, n := range selected {
+		out = append(out, byName[n])
+	}
+	return out, nil
+}
+
+// installOne installs one skill dir: ownership check, stage into the store,
+// link per agent, lock entry last.
+func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents []string, lk *lock.File, storeDir, lp string, out io.Writer) error {
+	name := skillDirName(root, opts.rename)
+
 	if len(targetAgents) == 0 {
 		return errors.New("no agents selected")
 	}

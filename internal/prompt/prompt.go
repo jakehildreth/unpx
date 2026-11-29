@@ -105,6 +105,21 @@ func (p *Picker) MultiSelect(message string, opts []Option) ([]string, error) {
 	return result, nil
 }
 
+// MultiSelectPreselected runs MultiSelect with initial options already
+// toggled (upstream add.ts initialSelected: lastSelectedAgents, else the
+// default set). Enter accepts the preselection.
+func (p *Picker) MultiSelectPreselected(message string, opts []Option, preselected []string) ([]string, error) {
+	result := append([]string(nil), preselected...)
+	f := huh.NewMultiSelect[string]().
+		Title(message).
+		Options(huhOptions(opts)...).
+		Value(&result)
+	if err := runForm(f); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
 // runForm runs a one-field form, mapping huh.ErrUserAborted to ErrCancelled.
 func runForm(field huh.Field) error {
 	err := huh.NewForm(huh.NewGroup(field)).Run()
@@ -145,6 +160,14 @@ func newConfirmModel(_ *Picker, message string, initial bool, result *bool) tea.
 
 // newMultiSelectModel wraps a MultiSelect as a tea.Model writing into result.
 func newMultiSelectModel(_ *Picker, message string, opts []Option, result *[]string) tea.Model {
+	f := huh.NewMultiSelect[string]().Title(message).Options(huhOptions(opts)...).Value(result)
+	return formModel{form: huh.NewForm(huh.NewGroup(f))}
+}
+
+// newMultiSelectModelPreselected wraps MultiSelectPreselected as a tea.Model
+// writing into result.
+func newMultiSelectModelPreselected(_ *Picker, message string, opts []Option, preselected []string, result *[]string) tea.Model {
+	*result = append([]string(nil), preselected...)
 	f := huh.NewMultiSelect[string]().Title(message).Options(huhOptions(opts)...).Value(result)
 	return formModel{form: huh.NewForm(huh.NewGroup(f))}
 }

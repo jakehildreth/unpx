@@ -44,18 +44,144 @@ Behavior notes:
 - **Generic git URLs** (GitLab, self-hosted, `git@`, `.git` suffix): clear
   "not yet supported" error until the go-git fallback (post-v1).
 
-## remove / list / init
+## remove (aliases `rm`, `r`)
 
-Pending M3.
+| Flag | Status | Notes |
+|---|---|---|
+| `-g` / `--global` | implemented | |
+| `-y` / `--yes` | implemented | skips the confirm prompt |
+| `--all` | implemented | removes only unpx-lock entries; upstream-managed and user-authored skills survive |
+| `-s` / `--skill` | implemented | name selection; `*` is the documented synonym for `--all` |
+| `-a` / `--agent` | implemented | restricts removal to the listed agents' dirs; store copy and lock entry go only when no other agent still links the skill |
 
-## update / check
+Behavior notes:
 
-Pending M4.
+- **Ownership:** remove deletes only what unpx owns. Disk targets come from the
+  unpx lock entry (store dir + listed agent dirs), never from a disk scan, so
+  upstream-installed skills are untouchable. Verified by `TestRemoveOwnedSkill`
+  and `TestRemoveAll`.
+- **`--all` + names** is refused (upstream footgun guard, #604).
+- Lock keys are matched by sanitized name or exact source (upstream
+  `resolveSkillsToRemove`).
 
-## find / use
+## list (alias `ls`)
 
-Pending M5.
+| Flag | Status | Notes |
+|---|---|---|
+| `-g` / `--global` | implemented | |
+| `--json` | implemented | shape mirrors upstream list.ts plus `managedBy` |
+| `-a` / `--agent` | implemented | filters unpx skills to those installed for the agent |
+
+Behavior notes:
+
+- Upstream-managed skills (from `.skill-lock.json` / `skills-lock.json`) are
+  shown marked `managed by npx skills`. Upstream's text output has no such
+  marker; unpx adds it so users can tell the two apart (SPEC.md M3). The JSON
+  shape is upstream's plus the `managedBy` field.
+- Upstream's `status` field (tracked/untracked/modified) is not yet
+  implemented; it needs the drift-hash scan, which lands with M4 `check`.
+
+## init
+
+| Flag | Status | Notes |
+|---|---|---|
+| `[name]` positional | implemented | scaffolds `<name>/SKILL.md`; bare `init` uses the cwd name |
+
+Behavior notes:
+
+- Template is byte-compatible with upstream `runInit` (cli.ts @ 57217cf).
+- Existing `SKILL.md` is never overwritten.
+
+## update (alias `upgrade`) / check
+
+| Flag | Status | Notes |
+|---|---|---|
+| `-g` / `--global` | implemented | |
+| `-p` / `--project` | implemented | both flags → both scopes |
+| `-y` / `--yes` | implemented | non-interactive scope auto-detect (upstream: project if project skills exist, else global) |
+| `[skills...]` positional | implemented | case-insensitive substring filter (upstream matchesSkillFilter) |
+
+Behavior notes:
+
+- **Detection:** each locked skill's source is re-fetched over HTTP (GitHub
+  archive, well-known, or direct download) and its folder re-hashed; a
+  mismatch with the lock's `computedHash` means an update. Upstream compares
+  GitHub tree SHAs via the Trees API or a git clone; unpx hashes the fetched
+  archive instead — same verdict, no git dependency (Decision 6).
+- **check mode** (upstream `runUpdate(args, 'check')`): reports
+  "↑ <name> has an update" per outdated skill and exits 1 without
+  installing. Verified by `TestCheckReportsOutdated`.
+- **Copies stay copies:** reinstall honors the lock's `mode` (upstream fix
+  34a28bf). Verified by `TestUpdateCopyStaysCopy`.
+- **check repairs:** broken agent symlinks/junctions whose target is missing
+  are re-linked from the store (verified by `TestCheckRepairsBrokenLink`;
+  the Windows junction case shares `link.Install`).
+- **Stray removal:** check removes store folders that look unpx-made (have a
+  SKILL.md) but are in neither the unpx lock nor the upstream locks. The
+  upstream-lock exclusion guards the shared store (Decision 8); regression
+  test `TestCheckKeepsUpstreamManagedSkills`.
+- **Scope picker:** upstream prompts interactively when no flag and TTY;
+  unpx currently follows the non-interactive auto-detect path
+  unconditionally. Interactive picker tracked as a gap.
+
+## find (aliases `search`, `f`, `s`)
+
+| Flag | Status | Notes |
+|---|---|---|
+| `[query...]` positional | implemented | positionals join with spaces into the query |
+| `--owner` | implemented | lowercased, validated against GitHub owner pattern |
+
+Behavior notes:
+
+- Calls `GET <base>/api/search?q=...` where base is `SKILLS_API_URL` else
+  `https://skills.sh` (upstream SEARCH_API_BASE). 10s timeout (SPEC.md).
+- Failure behavior per SPEC.md: unreachable / 5xx / invalid JSON → clear
+  error, exit 1. Upstream swallows these into an empty list; unpx fails
+  loudly so "no skills found" is never a lie.
+- HTTP 200 with zero results → "no skills found", exit 0.
+- Upstream's partial-match fallback (retry with dropped terms) is not yet
+  implemented; tracked as a gap.
+
+## use
+
+| Flag | Status | Notes |
+|---|---|---|
+| `<source>` positional | implemented | GitHub, well-known, download, local paths |
+| `-h` | implemented | use-specific help |
+| `--full-depth` | accepted | recursive skill discovery is default in the local/download path; the GitHub archive path fetches the whole tree |
+| `-s` / `--skill` | implemented | selects one skill; `#ref@skill` fragment also works |
+| `-a` / `--agent` | implemented | claude-code, codex, sarvam-code only (upstream USE_AGENT_CONFIGS) |
+
+Behavior notes:
+
+- Fetches via the shared HTTP fetchers to a temp dir (upstream clones with
+  git; identical on-disk result, Decision 6).
+- Prompt is byte-compatible with upstream `buildUsePrompt`; fixture test
+  `TestBuildUsePrompt` pins both the plain and support-files forms.
+- With no `--agent` the prompt goes to stdout (upstream
+  `process.stdout.write(prompt)`), so `unpx skills use … \| claude` works.
+- The agent launches interactively with the prompt as an argument; the
+  agent's exit code propagates (stub-binary test exits 42).
+- Missing agent binary → "not found" error naming the binary, exit 1.
+- Temp dir cleanup on success, error, and SIGINT (signal handler).
 
 ## import
 
-Pending M6.
+| Flag | Status | Notes |
+|---|---|---|
+| `-g` / `--global` | implemented | import only the upstream global lock |
+| `-p` / `--project` | implemented | import only the upstream project lock |
+| `-y` / `--yes` | implemented | accepted; import never prompts |
+
+Behavior notes:
+
+- import has no upstream counterpart; it is an unpx addition (SPEC.md M6).
+  It copies entries from the upstream locks into the unpx lock so `list`,
+  `update`, and `check` see npx skills installs.
+- Never writes upstream files; verified by a content-equality assertion in
+  `TestImportProjectV2`.
+- Idempotent: names the unpx lock already owns are skipped, so a second
+  import changes nothing (`TestImportIdempotent`).
+- Local upstream sources import with `mode: link` (upstream InstallMode).
+- Unknown upstream schema version → clear error naming the version, exit 1
+  (`TestImportUnknownVersion`); never a silent skip.

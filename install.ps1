@@ -1,0 +1,54 @@
+# install.ps1 — install unpx from GitHub Releases.
+# Downloads the right binary for this architecture, verifies its SHA-256
+# against the release checksums.txt, and installs it to
+# %LOCALAPPDATA%\Programs\unpx (or $env:UNPX_BIN_DIR).
+# Verify provenance after install:
+#   gh attestation verify "$env:LOCALAPPDATA\Programs\unpx\unpx.exe" --repo jakehildreth/unpx
+#Requires -Version 5.1
+[CmdletBinding()]
+param()
+
+$ErrorActionPreference = 'Stop'
+
+$Repo = 'jakehildreth/unpx'
+$BinDir = if ($env:UNPX_BIN_DIR) { $env:UNPX_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\unpx' }
+
+function Fail([string]$Message) {
+    Write-Error "install: $Message"
+    exit 1
+}
+
+$arch = switch ($env:PROCESSOR_ARCHITECTURE) {
+    'AMD64' { 'amd64' }
+    'ARM64' { 'arm64' }
+    default { Fail "unsupported architecture: $env:PROCESSOR_ARCHITECTURE" }
+}
+$Name = "unpx-windows-$arch.exe"
+
+# Latest tag from the redirect target (no API rate limit).
+$Response = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -Method Head -MaximumRedirection 0 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
+$Location = $Response.Headers.Location
+if (-not $Location) { Fail 'could not resolve latest release tag' }
+$Tag = ($Location -split '/')[-1]
+Write-Verbose "installing unpx $Tag (windows/$arch)"
+
+$Base = "https://github.com/$Repo/releases/download/$Tag"
+$Tmp = Join-Path ([IO.Path]::GetTempPath()) ("unpx-install-" + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $Tmp | Out-Null
+try {
+    Invoke-WebRequest -Uri "$Base/$Name" -OutFile (Join-Path $Tmp 'unpx.exe')
+    Invoke-WebRequest -Uri "$Base/checksums.txt" -OutFile (Join-Path $Tmp 'checksums.txt')
+
+    # Verify SHA-256 with the built-in cmdlet.
+    $Want = (Get-Content (Join-Path $Tmp 'checksums.txt') | Where-Object { $_ -match "\s$([regex]::Escape($Name))$" } | ForEach-Object { ($_ -split '\s+')[0] })
+    if (-not $Want) { Fail "no checksum for $Name in checksums.txt" }
+    $Got = (Get-FileHash (Join-Path $Tmp 'unpx.exe') -Algorithm SHA256).Hash.ToLowerInvariant()
+    if ($Got -ne $Want.ToLowerInvariant()) { Fail "SHA-256 mismatch for ${Name}: got $Got, want $Want" }
+
+    New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
+    Copy-Item (Join-Path $Tmp 'unpx.exe') (Join-Path $BinDir 'unpx.exe') -Force
+    Write-Host "installed $(Join-Path $BinDir 'unpx.exe')"
+    Write-Host "verify: gh attestation verify $(Join-Path $BinDir 'unpx.exe') --repo $Repo"
+} finally {
+    Remove-Item -Recurse -Force $Tmp -ErrorAction SilentlyContinue
+}

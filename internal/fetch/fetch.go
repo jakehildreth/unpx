@@ -48,8 +48,10 @@ type Options struct {
 }
 
 const (
-	defaultDownloadMaxBytes = 10 * 1024 * 1024
-	defaultExtractMaxBytes  = 25 * 1024 * 1024
+	// 100 MB covers real skill repos (ponytail is ~13 MB) while still
+	// bounding hostile archives. SKILLS_DOWNLOAD_MAX_BYTES overrides.
+	defaultDownloadMaxBytes = 100 * 1024 * 1024
+	defaultExtractMaxBytes  = 250 * 1024 * 1024
 	defaultExtractMaxFiles  = 1000
 	fetchTimeout            = 30 * time.Second
 )

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"unpx/internal/cli"
+
+	versioncheck "unpx/internal/version"
 )
 
 // version is injected at release time via -ldflags "-X main.version=<tag>".
@@ -43,6 +45,23 @@ func main() {
 		os.Exit(cli.Main([]string{"--help"}, os.Stdout, os.Stderr))
 	}
 
+	// Version check (SPEC.md Version Check): runs on every invocation except
+	// the help/version short-circuits above and any subcommand --help/-h.
+	if !containsHelpFlag(args[1:]) {
+		versioncheck.Check(version, os.Stderr)
+	}
+
 	cli.SetVersion(version)
 	os.Exit(cli.Main(args[1:], os.Stdout, os.Stderr))
+}
+
+// containsHelpFlag reports whether args include --help or -h (subcommand
+// help short-circuits skip the version check, matching upstream).
+func containsHelpFlag(args []string) bool {
+	for _, a := range args {
+		if a == "--help" || a == "-h" {
+			return true
+		}
+	}
+	return false
 }
