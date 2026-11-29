@@ -3,6 +3,7 @@
 package link
 
 import (
+	"encoding/binary"
 	"os"
 	"path/filepath"
 	"syscall"
@@ -87,11 +88,18 @@ func createJunction(target, linkPath string) error {
 	*(*uint16)(unsafe.Pointer(&buf[12])) = uint16(substBytes + 2) // PrintNameOffset
 	*(*uint16)(unsafe.Pointer(&buf[14])) = uint16(printBytes)     // PrintNameLength
 
-	dst := unsafe.Slice((*uint16)(unsafe.Pointer(&buf[16])), dataLen/2)
-	n := copy(dst, subst16[:len(subst16)-1])
-	dst[n] = 0
-	m := copy(dst[n+1:], print16[:len(print16)-1])
-	dst[n+1+m] = 0
+	// Write the UTF-16 path buffer without unsafe.Slice: checkptr (enabled by
+	// -race on Windows) rejects a []uint16 view over a []byte backing store
+	// as straddling allocations. binary.LittleEndian keeps the same layout.
+	off := 16
+	for _, u := range subst16 {
+		binary.LittleEndian.PutUint16(buf[off:], u)
+		off += 2
+	}
+	for _, u := range print16 {
+		binary.LittleEndian.PutUint16(buf[off:], u)
+		off += 2
+	}
 
 	var bytesReturned uint32
 	return windows.DeviceIoControl(
