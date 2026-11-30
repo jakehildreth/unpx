@@ -25,11 +25,14 @@ $arch = switch ($env:PROCESSOR_ARCHITECTURE) {
 }
 $Name = "unpx-windows-$arch.exe"
 
-# Latest tag from the redirect target (no API rate limit).
-$Response = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -Method Head -MaximumRedirection 0 -SkipHttpErrorCheck -ErrorAction SilentlyContinue
-$Location = $Response.Headers.Location
-if (-not $Location) { Fail 'could not resolve latest release tag' }
-$Tag = ($Location -split '/')[-1]
+# Latest tag: follow the /releases/latest redirect and take the final URL's
+# last segment. BaseResponse.ResponseUri is null on PowerShell Core (known
+# CoreFX quirk); RequestMessage.RequestUri holds the final URL on both 5.1
+# and 7. (Do not use -MaximumRedirection 0 + Headers.Location: 5.1 throws on
+# the 302, and 7 returns Location as a string array.)
+$Response = Invoke-WebRequest -Uri "https://github.com/$Repo/releases/latest" -Method Head
+$Tag = ($Response.BaseResponse.RequestMessage.RequestUri.AbsoluteUri -split '/')[-1]
+if (-not $Tag) { Fail 'could not resolve latest release tag' }
 Write-Verbose "installing unpx $Tag (windows/$arch)"
 
 $Base = "https://github.com/$Repo/releases/download/$Tag"
