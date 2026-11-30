@@ -21,6 +21,12 @@ jobs:
       - name: test
         run: go test -race ./...
 
+      - name: installer tests
+        shell: pwsh
+        run: |
+          Install-Module Pester -Force -Scope CurrentUser -SkipPublisherCheck
+          Invoke-Pester -Path ./install.Tests.ps1
+
       - name: build
         run: go build ./cmd/unpx
 
