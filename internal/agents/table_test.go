@@ -7,10 +7,11 @@ import (
 )
 
 // TestTableComplete verifies the generated table holds all 79 upstream entries
-// from vendored agents.ts @ 57217cf, including the "universal" pseudo-entry.
+// from vendored agents.ts @ 57217cf (including the "universal" pseudo-entry),
+// plus the local "omp" addition.
 func TestTableComplete(t *testing.T) {
-	if got, want := len(Table), 79; got != want {
-		t.Fatalf("len(Table) = %d, want %d (upstream agents.ts entries incl. universal)", got, want)
+	if got, want := len(Table), 80; got != want {
+		t.Fatalf("len(Table) = %d, want %d (upstream agents.ts entries incl. universal, plus local omp)", got, want)
 	}
 }
 

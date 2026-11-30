@@ -894,6 +894,17 @@ var Table = map[string]Agent{
 		GlobalReadsCanonical:            true,
 		CreateProjectSkillsDirByDefault: false,
 	},
+	"omp": {
+		Name:                            "omp",
+		DisplayName:                     "omp",
+		SkillsDir:                       ".agents/skills",
+		GlobalSkillsDir:                 "{home}/.omp/agent/skills",
+		Detect:                          DetectRule{Kind: "anyPathExists", Paths: []string{"{home}/.omp/agent"}},
+		ShowInUniversalList:             true,
+		ShowInUniversalPrompt:           true,
+		GlobalReadsCanonical:            false,
+		CreateProjectSkillsDirByDefault: false,
+	},
 }
 
 // LegacyProjectSkillDirs are project skill dirs from before agents moved to
