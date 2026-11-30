@@ -54,27 +54,27 @@ Describe 'install.ps1' {
             $script:bin = Join-Path $TestDrive ("bin-" + [Guid]::NewGuid().ToString('N'))
         }
         It 'windows/amd64 installs unpx.exe' {
-            & $Script:LocalScript -OS windows -Arch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            & $Script:LocalScript -TargetOS windows -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
             Test-Path (Join-Path $script:bin 'unpx.exe') | Should -BeTrue
         }
         It 'windows/arm64 installs unpx.exe' {
-            & $Script:LocalScript -OS windows -Arch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            & $Script:LocalScript -TargetOS windows -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
             Test-Path (Join-Path $script:bin 'unpx.exe') | Should -BeTrue
         }
         It 'linux/amd64 installs unpx (no .exe)' {
-            & $Script:LocalScript -OS linux -Arch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
             Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
         }
         It 'linux/arm64 installs unpx (no .exe)' {
-            & $Script:LocalScript -OS linux -Arch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            & $Script:LocalScript -TargetOS linux -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
             Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
         }
         It 'darwin/amd64 installs unpx (no .exe)' {
-            & $Script:LocalScript -OS darwin -Arch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            & $Script:LocalScript -TargetOS darwin -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
             Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
         }
         It 'darwin/arm64 installs unpx (no .exe)' {
-            & $Script:LocalScript -OS darwin -Arch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            & $Script:LocalScript -TargetOS darwin -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
             Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
         }
     }
@@ -84,7 +84,7 @@ Describe 'install.ps1' {
             $local = Join-Path $TestDrive 'lappdata'
             $env:LOCALAPPDATA = $local
             try {
-                & $Script:LocalScript -OS windows -Arch amd64 -Tag '2099.1.10100'
+                & $Script:LocalScript -TargetOS windows -TargetArch amd64 -Tag '2099.1.10100'
                 Test-Path (Join-Path $local 'Programs\unpx\unpx.exe') | Should -BeTrue
             } finally {
                 Remove-Item env:LOCALAPPDATA -ErrorAction SilentlyContinue
@@ -96,7 +96,7 @@ Describe 'install.ps1' {
             Remove-Item env:UNPX_BIN_DIR -ErrorAction SilentlyContinue
             Remove-Item env:LOCALAPPDATA -ErrorAction SilentlyContinue
             try {
-                & $Script:LocalScript -OS linux -Arch amd64 -Tag '2099.1.10100'
+                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
                 Test-Path (Join-Path $HOME '.local/bin/unpx') | Should -BeTrue
             } finally {
                 if ($savedU) { $env:UNPX_BIN_DIR = $savedU }
@@ -108,7 +108,7 @@ Describe 'install.ps1' {
             $custom = Join-Path $TestDrive 'custom'
             $env:UNPX_BIN_DIR = $custom
             try {
-                & $Script:LocalScript -OS linux -Arch amd64 -Tag '2099.1.10100'
+                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
                 Test-Path (Join-Path $custom 'unpx') | Should -BeTrue
             } finally {
                 Remove-Item env:UNPX_BIN_DIR -ErrorAction SilentlyContinue
@@ -116,7 +116,7 @@ Describe 'install.ps1' {
         }
         It 'BinDirOverride wins over everything' {
             $custom = Join-Path $TestDrive 'override'
-            & $Script:LocalScript -OS linux -Arch amd64 -Tag '2099.1.10100' -BinDirOverride $custom
+            & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $custom
             Test-Path (Join-Path $custom 'unpx') | Should -BeTrue
         }
     }
@@ -130,7 +130,7 @@ Describe 'install.ps1' {
             (Get-Content $Script:LocalScript -Raw) -replace 'checksums\.txt', 'checksums-bad.txt' |
                 Set-Content $badScript
             $bin = Join-Path $TestDrive 'bin-bad'
-            try { & $badScript -OS linux -Arch amd64 -Tag '2099.1.10100' -BinDirOverride $bin 2>$null } catch { }
+            try { & $badScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $bin 2>$null } catch { }
             Test-Path (Join-Path $bin 'unpx') | Should -BeFalse
         }
     }
