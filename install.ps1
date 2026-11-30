@@ -11,7 +11,9 @@ param()
 $ErrorActionPreference = 'Stop'
 
 $Repo = 'jakehildreth/unpx'
-$BinDir = if ($env:UNPX_BIN_DIR) { $env:UNPX_BIN_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\unpx' }
+# Default install dir is OS-aware: %LOCALAPPDATA% exists only on Windows;
+# macOS/Linux get ~/.local/bin like install.sh. UNPX_BIN_DIR overrides both.
+$BinDir = if ($env:UNPX_BIN_DIR) { $env:UNPX_BIN_DIR } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\unpx' } else { Join-Path $HOME '.local/bin' }
 
 function Fail([string]$Message) {
     Write-Error "install: $Message"
