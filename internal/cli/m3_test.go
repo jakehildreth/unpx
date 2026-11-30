@@ -215,6 +215,51 @@ func TestListOutput(t *testing.T) {
 	}
 }
 
+// TestListMissing verifies lock entries whose path is gone from disk are
+// grouped under a Missing section (upstream list.ts parity) and carry
+// status "missing" in JSON.
+func TestListMissing(t *testing.T) {
+	proj := setupProjectWithSkill(t)
+	// pdf stays on disk; web-design (upstream lock) is deleted.
+	if err := os.RemoveAll(filepath.Join(proj, ".agents", "skills", "web-design")); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"list"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	got := out.String()
+	if !strings.Contains(got, "Missing (in the lock file, not on disk)") {
+		t.Errorf("missing section absent: %q", got)
+	}
+	if !strings.Contains(got, "web-design") {
+		t.Errorf("missing entry absent: %q", got)
+	}
+	// pdf must render as installed, above the Missing section.
+	if strings.Index(got, "pdf") > strings.Index(got, "Missing") {
+		t.Errorf("pdf listed after Missing section: %q", got)
+	}
+
+	out.Reset()
+	if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	var entries []listEntry
+	if err := json.Unmarshal(out.Bytes(), &entries); err != nil {
+		t.Fatalf("json parse: %v\n%s", err, out.String())
+	}
+	var web *listEntry
+	for i := range entries {
+		if entries[i].Name == "web-design" {
+			web = &entries[i]
+		}
+	}
+	if web == nil || web.Status != "missing" {
+		t.Errorf("web-design entry = %+v, want status missing", web)
+	}
+}
+
 // TestListJSON verifies --json output shape at parity with upstream.
 func TestListJSON(t *testing.T) {
 	setupProjectWithSkill(t)

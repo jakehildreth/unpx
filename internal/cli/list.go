@@ -66,6 +66,9 @@ type listEntry struct {
 	SourceURL   string   `json:"sourceUrl,omitempty"`
 	SourceType  string   `json:"sourceType"`
 	RenamedFrom string   `json:"renamedFrom,omitempty"`
+	// Status is "installed" or "missing" (in the lock, not on disk), matching
+	// upstream list.ts. Omitted when installed for backward compatibility.
+	Status string `json:"status,omitempty"`
 	// ManagedBy is "unpx" (our lock) or "npx skills" (upstream lock). Upstream
 	// has no equivalent; unpx adds it to tell the two apart (SPEC.md M3).
 	ManagedBy string `json:"managedBy"`
@@ -130,11 +133,24 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 	}
 	entries = append(entries, upEntries...)
 
-	if opts.json {
-		if entries == nil {
-			entries = []listEntry{}
+	// Disk check (upstream list.ts): lock entries whose path is gone are
+	// "missing", listed separately in text output.
+	var installed, missing []listEntry
+	for _, e := range entries {
+		if _, err := os.Stat(e.Path); err != nil {
+			e.Status = "missing"
+			missing = append(missing, e)
+		} else {
+			installed = append(installed, e)
 		}
-		data, err := json.MarshalIndent(entries, "", "  ")
+	}
+
+	if opts.json {
+		all := append(installed, missing...)
+		if all == nil {
+			all = []listEntry{}
+		}
+		data, err := json.MarshalIndent(all, "", "  ")
 		if err != nil {
 			return err
 		}
@@ -146,7 +162,7 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 		_, _ = fmt.Fprintf(out, "No %s skills found.\n", scope)
 		return nil
 	}
-	for _, e := range entries {
+	printEntry := func(e listEntry) {
 		mark := ""
 		if e.ManagedBy != "unpx" {
 			mark = " (managed by npx skills)"
@@ -156,6 +172,15 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 			renamed = fmt.Sprintf(" (renamed from %s)", e.RenamedFrom)
 		}
 		_, _ = fmt.Fprintf(out, "%s%s%s\n  %s\n", e.Name, mark, renamed, e.Path)
+	}
+	for _, e := range installed {
+		printEntry(e)
+	}
+	if len(missing) > 0 {
+		_, _ = fmt.Fprintln(out, "\nMissing (in the lock file, not on disk)")
+		for _, e := range missing {
+			_, _ = fmt.Fprintf(out, "  %s  Source: %s\n", e.Name, e.Source)
+		}
 	}
 	return nil
 }
