@@ -11,6 +11,7 @@ package main
 
 import (
 	"fmt"
+	"go/format"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -382,6 +383,20 @@ func main() {
 		b.WriteString("\t},\n")
 	}
 
+	// Local addition: omp is not an upstream agent. Emitted as a literal so the
+	// generated file stays byte-stable without touching vendored agents.ts.
+	b.WriteString("\t\"omp\": {\n")
+	b.WriteString("\t\tName: \"omp\",\n")
+	b.WriteString("\t\tDisplayName: \"omp\",\n")
+	b.WriteString("\t\tSkillsDir: \".agents/skills\",\n")
+	b.WriteString("\t\tGlobalSkillsDir: \"{home}/.omp/agent/skills\",\n")
+	b.WriteString("\t\tDetect: DetectRule{Kind: \"anyPathExists\", Paths: []string{\"{home}/.omp/agent\"}},\n")
+	b.WriteString("\t\tShowInUniversalList: true,\n")
+	b.WriteString("\t\tShowInUniversalPrompt: true,\n")
+	b.WriteString("\t\tGlobalReadsCanonical: false,\n")
+	b.WriteString("\t\tCreateProjectSkillsDirByDefault: false,\n")
+	b.WriteString("\t},\n")
+
 	b.WriteString("}\n\n")
 	b.WriteString("// LegacyProjectSkillDirs are project skill dirs from before agents moved to\n")
 	b.WriteString("// the universal .agents/skills; upstream keeps them searchable.\n")
@@ -394,8 +409,14 @@ func main() {
 	if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
 		fatal("mkdir: %v", err)
 	}
-	if err := os.WriteFile(out, []byte(b.String()), 0o644); err != nil {
+	// Format before writing so regeneration is byte-stable (gofmt-aligned)
+	// without a manual gofmt pass.
+	formatted, err := format.Source([]byte(b.String()))
+	if err != nil {
+		fatal("format generated source: %v", err)
+	}
+	if err := os.WriteFile(out, formatted, 0o644); err != nil {
 		fatal("write %s: %v", out, err)
 	}
-	fmt.Printf("gen_agents: wrote %s (%d agents, %d legacy dirs)\n", out, len(entries), len(legacyDirs))
+	fmt.Printf("gen_agents: wrote %s (%d agents + omp, %d legacy dirs)\n", out, len(entries), len(legacyDirs))
 }
