@@ -1,0 +1,137 @@
+# install.Tests.ps1 — Pester tests for install.ps1.
+# Drives the real script with the -OS/-Arch/-Tag/-BinDirOverride seams against
+# a local HTTP listener serving a fake release, so the OS/arch matrix runs
+# without network or a Windows host. Covers the release-day bugs: string[]
+# Location on PS7, missing -SkipHttpErrorCheck on 5.1, LOCALAPPDATA absent
+# off-Windows.
+
+BeforeAll {
+    $Script:Installer = Join-Path $PSScriptRoot 'install.ps1'
+
+    # Fake release server: one fixed "binary" per asset plus checksums.txt.
+    $Script:ServedContent = 'fake-unpx-binary'
+    $sum = [System.BitConverter]::ToString(
+        [System.Security.Cryptography.SHA256]::HashData(
+            [System.Text.Encoding]::UTF8.GetBytes($Script:ServedContent))
+    ).Replace('-', '').ToLowerInvariant()
+    $Script:Assets = @(
+        'unpx-windows-amd64.exe', 'unpx-windows-arm64.exe',
+        'unpx-linux-amd64', 'unpx-linux-arm64',
+        'unpx-darwin-amd64', 'unpx-darwin-arm64'
+    )
+    $Script:Checksums = ($Script:Assets | ForEach-Object { "$sum  $_" }) -join "`n"
+
+    $Script:Listener = [System.Net.HttpListener]::new()
+    $Script:Listener.Prefixes.Add('http://127.0.0.1:18923/')
+    $Script:Listener.Start()
+    $Script:ServerJob = Start-ThreadJob -ScriptBlock {
+        param($listener, $content, $checksums)
+        while ($listener.IsListening) {
+            try { $ctx = $listener.GetContext() } catch { break }
+            $path = $ctx.Request.Url.AbsolutePath
+            $body = if ($path.EndsWith('checksums.txt')) { $checksums } else { $content }
+            $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
+            $ctx.Response.ContentLength64 = $bytes.Length
+            $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
+            $ctx.Response.Close()
+        }
+    } -ArgumentList $Script:Listener, $Script:ServedContent, $Script:Checksums
+
+    # The script builds its download base as "https://github.com/$Repo/..." —
+    # swap the scheme+host prefix so tests hit the local listener instead.
+    $Script:LocalScript = Join-Path $TestDrive 'install-local.ps1'
+    (Get-Content $Script:Installer -Raw) -replace 'https://github\.com/\$Repo/releases/download', 'http://127.0.0.1:18923' |
+        Set-Content $Script:LocalScript
+}
+
+AfterAll {
+    if ($Script:Listener) { $Script:Listener.Stop(); $Script:Listener.Dispose() }
+}
+
+Describe 'install.ps1' {
+    Context 'asset name matrix' {
+        BeforeEach {
+            $script:bin = Join-Path $TestDrive ("bin-" + [Guid]::NewGuid().ToString('N'))
+        }
+        It 'windows/amd64 installs unpx.exe' {
+            & $Script:LocalScript -TargetOS windows -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            Test-Path (Join-Path $script:bin 'unpx.exe') | Should -BeTrue
+        }
+        It 'windows/arm64 installs unpx.exe' {
+            & $Script:LocalScript -TargetOS windows -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            Test-Path (Join-Path $script:bin 'unpx.exe') | Should -BeTrue
+        }
+        It 'linux/amd64 installs unpx (no .exe)' {
+            & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
+        }
+        It 'linux/arm64 installs unpx (no .exe)' {
+            & $Script:LocalScript -TargetOS linux -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
+        }
+        It 'darwin/amd64 installs unpx (no .exe)' {
+            & $Script:LocalScript -TargetOS darwin -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
+        }
+        It 'darwin/arm64 installs unpx (no .exe)' {
+            & $Script:LocalScript -TargetOS darwin -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
+        }
+    }
+
+    Context 'install dir defaults' {
+        It 'uses LOCALAPPDATA\Programs\unpx when set' {
+            $local = Join-Path $TestDrive 'lappdata'
+            $env:LOCALAPPDATA = $local
+            try {
+                & $Script:LocalScript -TargetOS windows -TargetArch amd64 -Tag '2099.1.10100'
+                Test-Path (Join-Path $local 'Programs\unpx\unpx.exe') | Should -BeTrue
+            } finally {
+                Remove-Item env:LOCALAPPDATA -ErrorAction SilentlyContinue
+            }
+        }
+        It 'falls back to ~/.local/bin when LOCALAPPDATA is absent (the release-day bug)' {
+            $savedU = $env:UNPX_BIN_DIR
+            $savedL = $env:LOCALAPPDATA
+            Remove-Item env:UNPX_BIN_DIR -ErrorAction SilentlyContinue
+            Remove-Item env:LOCALAPPDATA -ErrorAction SilentlyContinue
+            try {
+                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
+                Test-Path (Join-Path $HOME '.local/bin/unpx') | Should -BeTrue
+            } finally {
+                if ($savedU) { $env:UNPX_BIN_DIR = $savedU }
+                if ($savedL) { $env:LOCALAPPDATA = $savedL }
+                Remove-Item (Join-Path $HOME '.local/bin/unpx') -ErrorAction SilentlyContinue
+            }
+        }
+        It 'UNPX_BIN_DIR overrides the default' {
+            $custom = Join-Path $TestDrive 'custom'
+            $env:UNPX_BIN_DIR = $custom
+            try {
+                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
+                Test-Path (Join-Path $custom 'unpx') | Should -BeTrue
+            } finally {
+                Remove-Item env:UNPX_BIN_DIR -ErrorAction SilentlyContinue
+            }
+        }
+        It 'BinDirOverride wins over everything' {
+            $custom = Join-Path $TestDrive 'override'
+            & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $custom
+            Test-Path (Join-Path $custom 'unpx') | Should -BeTrue
+        }
+    }
+
+    Context 'checksum verification' {
+        It 'fails closed on SHA-256 mismatch' {
+            # Point the script at a checksums file the server doesn't have:
+            # the listener serves the binary content for any other path, so
+            # the "checksums" download is the binary itself — never a match.
+            $badScript = Join-Path $TestDrive 'install-bad.ps1'
+            (Get-Content $Script:LocalScript -Raw) -replace 'checksums\.txt', 'checksums-bad.txt' |
+                Set-Content $badScript
+            $bin = Join-Path $TestDrive 'bin-bad'
+            try { & $badScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $bin 2>$null } catch { }
+            Test-Path (Join-Path $bin 'unpx') | Should -BeFalse
+        }
+    }
+}

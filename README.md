@@ -8,17 +8,17 @@ The only change to any upstream example: replace `npx` with `unpx`.
 
 ## Install
 
+Pick by shell, not OS. Each script downloads the right binary for your machine, verifies its SHA-256 against the release `checksums.txt`, installs it, and adds the install dir to your PATH.
+
 ```sh
-# macOS / Linux
+# zsh / bash / sh (macOS, Linux)
 curl -fsSL https://github.com/jakehildreth/unpx/releases/latest/download/install.sh | sh
 ```
 
 ```powershell
-# Windows
+# PowerShell (Windows, macOS, Linux)
 irm https://github.com/jakehildreth/unpx/releases/latest/download/install.ps1 | iex
 ```
-
-Both scripts download the right binary, verify its SHA-256 against the release `checksums.txt` with built-in tools, and install it.
 
 Every release binary carries a GitHub artifact attestation. Verify provenance after install:
 
