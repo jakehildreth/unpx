@@ -20,6 +20,7 @@ import {
   buildUpdateInstallSource,
   buildLocalUpdateSource,
   buildLocalCloneSource,
+  buildGitHubCompareUrl,
   shouldUseFullDepthForUpdate,
 } from './update-source.ts';
 import { cloneRepo, cleanupTempDir, getGitTreeHash, getHeadCommit } from './git.ts';
@@ -97,7 +98,7 @@ function placementResolver(
     return {
       global,
       targets,
-      mode: installMode ?? defaultInstallMode(targets),
+      mode: installMode ?? defaultInstallMode(targets, global),
       createMissingAgentRoot: (agent) => hasSubagents && agent === 'eve',
     };
   };
@@ -125,6 +126,31 @@ async function installedSkillNames(global: boolean): Promise<Set<string>> {
   return new Set((await listInstalledSkills({ global })).map((skill) => skill.name));
 }
 
+/**
+ * The clone's skills with their repo-relative SKILL.md paths, for resolving
+ * locked paths against. Discovery walks a bounded depth, so each locked
+ * folder is checked as well: a skill still there is current, not relocated
+ * to a same-name folder discovery did reach.
+ */
+async function discoverCloneSkills(
+  tempDir: string,
+  lockedPaths: Array<string | undefined>
+): Promise<{ skills: Skill[]; locations: DiscoveredSkillLocation[] }> {
+  const skills = await discoverSkills(tempDir, undefined, {
+    fullDepth: true,
+    includeDuplicateNames: true,
+    knownSkillDirs: lockedPaths.flatMap((path) => (path ? [dirname(path)] : [])),
+  });
+  return { skills, locations: cloneSkillLocations(tempDir, skills) };
+}
+
+function cloneSkillLocations(tempDir: string, skills: Skill[]): DiscoveredSkillLocation[] {
+  return skills.map((skill) => ({
+    name: skill.name,
+    skillPath: join(relative(tempDir, skill.path), 'SKILL.md').split(sep).join('/'),
+  }));
+}
+
 function targetOutcome(results: TargetInstallResult[]): { ok: boolean; failed: string[] } {
   return {
     ok: results.some((r) => r.success),
@@ -145,7 +171,7 @@ export interface UpdateCheckOptions {
   /** Optional skill name(s) to filter on (positional args) */
   skills?: string[];
   /** Check mode: report each skill that has an update instead of installing it. */
-  reportOutdated?: (name: string) => void;
+  reportOutdated?: (name: string, compareUrl?: string) => void;
 }
 
 /**
@@ -887,14 +913,10 @@ export async function updateGlobalSkills(
     if (note) console.log(`  ${DIM}${note}${RESET}`);
 
     try {
-      const discovered = await discoverSkills(tempDir, undefined, {
-        fullDepth: true,
-        includeDuplicateNames: true,
-      });
-      const discoveredLocations = discovered.map((skill) => ({
-        name: skill.name,
-        skillPath: join(relative(tempDir, skill.path), 'SKILL.md').split(sep).join('/'),
-      }));
+      const { locations: discoveredLocations } = await discoverCloneSkills(
+        tempDir,
+        lockedNamesFor(firstEntry).map((name) => lock.skills[name]?.skillPath)
+      );
 
       const resolution = await checkAndPromptForDeletions(
         source,
@@ -953,22 +975,11 @@ export async function updateGlobalSkills(
     return { successCount, failCount, checkedCount: 0 };
   }
 
-  if (checkable.length === 0 && skipped.length === 0) {
-    if (!otherChanged) {
-      console.log(`${TEXT}✓ All global skills are up to date${RESET}`);
-    }
-    return { successCount, failCount, checkedCount };
-  }
-
-  if (checkable.length === 0 && skipped.length > 0) {
-    printSkippedSkills(skipped);
-    return { successCount, failCount, checkedCount };
-  }
-
   if (updates.length === 0) {
-    if (!otherChanged) {
+    if (!otherChanged && skipped.length === 0) {
       console.log(`${TEXT}✓ All global skills are up to date${RESET}`);
     }
+    printSkippedSkills(skipped);
     return { successCount, failCount, checkedCount };
   }
 
@@ -1224,17 +1235,15 @@ export async function updateProjectSkills(
       // Generic Git sources reinstall by name, so they keep full discovery to
       // detect same-name mirrors.
       const reinstallsByName = shouldUseFullDepthForUpdate(firstEntry);
-      let discovered = reinstallsByName
+      const locked = reinstallsByName
         ? null
         : await readLockedSkills(tempDir, localLock.skills, allLockedForSource);
-      discovered ??= await discoverSkills(tempDir, undefined, {
-        fullDepth: true,
-        includeDuplicateNames: true,
-      });
-      const discoveredLocations = discovered.map((skill) => ({
-        name: skill.name,
-        skillPath: join(relative(tempDir, skill.path), 'SKILL.md').split(sep).join('/'),
-      }));
+      const { skills: discovered, locations: discoveredLocations } = locked
+        ? { skills: locked, locations: cloneSkillLocations(tempDir, locked) }
+        : await discoverCloneSkills(
+            tempDir,
+            allLockedForSource.map((name) => localLock.skills[name]?.skillPath)
+          );
 
       const resolution = await checkAndPromptForDeletions(
         source,
@@ -1261,11 +1270,9 @@ export async function updateProjectSkills(
         // unchanged skill is not reinstalled.
         const locked = asLocked(current, { name: skill.name, skillName: skill.entry.skillName });
         const computedHash = await sourceSkillHash(locked).catch(() => null);
-        if (
-          skillPath === skill.entry.skillPath &&
-          computedHash === skill.entry.computedHash &&
-          onDisk.has(skill.name)
-        ) {
+        const changed =
+          skillPath !== skill.entry.skillPath || computedHash !== skill.entry.computedHash;
+        if (!changed && onDisk.has(skill.name)) {
           upToDateCount++;
           // Pin a lock written before commits were recorded, so restores stop following the branch
           if (commit && !skill.entry.commit && !options.reportOutdated) {
@@ -1274,7 +1281,10 @@ export async function updateProjectSkills(
           continue;
         }
         if (options.reportOutdated) {
-          options.reportOutdated(skill.name);
+          options.reportOutdated(
+            skill.name,
+            changed ? buildGitHubCompareUrl(cloneSource, skill.entry.commit, commit) : undefined
+          );
           continue;
         }
 
@@ -1381,9 +1391,10 @@ export async function runUpdate(
   if (mode === 'check') {
     // Never prompt: pick the scope automatically and only report upstream deletions.
     options.yes = true;
-    options.reportOutdated = (name) => {
+    options.reportOutdated = (name, compareUrl) => {
       outdatedCount++;
       console.log(`${TEXT}↑ ${sanitizeMetadata(name)} has an update${RESET}`);
+      if (compareUrl) console.log(`  Repository changes: ${compareUrl}`);
     };
   }
   const scope = await resolveUpdateScope(options);

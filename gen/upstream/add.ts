@@ -24,9 +24,11 @@ import {
   getCanonicalPath,
   getInstallPath,
   findCategoryDirSkills,
+  getAgentBaseDir,
   installWellKnownSkillForAgent,
   sanitizeName,
   setInstalledSkillName,
+  shouldSkipProjectAgentDir,
   type InstallMode,
 } from './installer.ts';
 import {
@@ -95,6 +97,7 @@ import {
 import { collectSkillsShFiles, computeSkillsShTreeHash } from './skills-sh-hash.ts';
 import packageJson from '../package.json' with { type: 'json' };
 import { parseCliArgs } from './cli-args.ts';
+import { getUpdateNotice } from './update-notice.ts';
 import {
   downloadNotionUrl,
   isNotionPackUrl,
@@ -481,12 +484,43 @@ export async function nonInteractiveTargetAgents(
  * directories; a single directory, or Eve (which owns each (sub)agent dir),
  * gets a plain copy.
  */
-export function defaultInstallMode(targets: InstallTarget[]): InstallMode {
+export function defaultInstallMode(targets: InstallTarget[], global: boolean): InstallMode {
   const allEve = targets.every((t) => t.agent === 'eve');
   const uniqueDirs = new Set(
-    targets.map((t) => (t.subagent ? `eve:subagent:${t.subagent}` : agents[t.agent].skillsDir))
+    targets.map((t) => getAgentBaseDir(t.agent, global, undefined, t.subagent))
   );
   return uniqueDirs.size <= 1 || allEve ? 'copy' : 'symlink';
+}
+
+/**
+ * Builds result lines for a copied skill: one line per distinct path, then the
+ * agents skipped because their project directory doesn't exist.
+ */
+function buildCopyResultLines(
+  skillName: string,
+  results: Array<{ agent: string; path: string; skipReason?: string }>,
+  cwd: string
+): string[] {
+  const lines = [`${pc.green('✓')} ${skillName} ${pc.dim('(copied)')}`];
+  const shortPaths = new Set<string>();
+  const skipped: string[] = [];
+  for (const r of results) {
+    if (r.skipReason === 'missing-agent-project-directory') {
+      skipped.push(r.agent);
+      continue;
+    }
+    const shortPath = shortenPath(r.path, cwd);
+    if (!shortPaths.has(shortPath)) {
+      shortPaths.add(shortPath);
+      lines.push(`  ${pc.dim('→')} ${shortPath}`);
+    }
+  }
+  if (skipped.length > 0) {
+    lines.push(
+      `  ${pc.yellow('skipped:')} ${formatList(skipped)} ${pc.dim('(project directory not found)')}`
+    );
+  }
+  return lines;
 }
 
 /**
@@ -1214,15 +1248,16 @@ async function handleWellKnownSkills(
 
   // Surface an unusable lock before touching disk rather than after installing.
   if (!installGlobally) await readLocalLock();
+  const updateNotice = startUpdateNotice(installGlobally, selectedSkills);
 
-  // Determine install mode (symlink vs copy)
-  let installMode: InstallMode = options.copy ? 'copy' : 'symlink';
+  let installMode: InstallMode = options.copy
+    ? 'copy'
+    : defaultInstallMode(
+        targetAgents.map((agent) => ({ agent })),
+        installGlobally
+      );
 
-  // Only prompt for install mode when there are multiple unique target directories.
-  // When all selected agents share the same skillsDir, symlink vs copy is meaningless.
-  const uniqueDirs = new Set(targetAgents.map((a) => agents[a].skillsDir));
-
-  if (!options.copy && !options.yes && uniqueDirs.size > 1) {
+  if (!options.copy && !options.yes && installMode === 'symlink') {
     const modeChoice = await p.select({
       message: 'Installation method',
       options: [
@@ -1240,9 +1275,6 @@ async function handleWellKnownSkills(
     }
 
     installMode = modeChoice as InstallMode;
-  } else if (uniqueDirs.size <= 1) {
-    // Single target directory — default to copy (no symlink needed)
-    installMode = 'copy';
   }
 
   const cwd = process.cwd();
@@ -1327,6 +1359,7 @@ async function handleWellKnownSkills(
     });
     selectedSkills = selectedSkills.filter((skill) => !fromSource.has(skill));
     if (selectedSkills.length === 0) {
+      await printUpdateNotice(updateNotice);
       console.log();
       p.outro(
         pc.green('Done!') +
@@ -1466,15 +1499,7 @@ async function handleWellKnownSkills(
 
       if (firstResult.mode === 'copy') {
         // Copy mode: show skill name and list all agent paths
-        resultLines.push(`${pc.green('✓')} ${skillName} ${pc.dim('(copied)')}`);
-        const shortPathsSet = new Set<string>();
-        for (const r of skillResults) {
-          const shortPath = shortenPath(r.path, cwd);
-          if (!shortPathsSet.has(shortPath)) {
-            shortPathsSet.add(shortPath);
-            resultLines.push(`  ${pc.dim('→')} ${shortPath}`);
-          }
-        }
+        resultLines.push(...buildCopyResultLines(skillName, skillResults, cwd));
       } else {
         // Symlink mode: show canonical path and universal/symlinked agents
         if (firstResult.canonicalPath) {
@@ -1507,9 +1532,11 @@ async function handleWellKnownSkills(
     for (const r of failed) {
       p.log.message(`  ${pc.red('✗')} ${r.skill} → ${r.agent}: ${pc.dim(r.error)}`);
     }
+    process.exitCode = 1;
   }
 
   warnCategoryConflicts(categoryConflicts);
+  await printUpdateNotice(updateNotice);
 
   console.log();
   p.outro(
@@ -1872,16 +1899,26 @@ export async function installToTargets(
   placement: InstallPlacement
 ): Promise<TargetInstallResult[]> {
   const results: TargetInstallResult[] = [];
+  const createsRoot = (agent: AgentType) => placement.createMissingAgentRoot?.(agent) ?? false;
+  const cwd = placement.cwd || process.cwd();
   for (const skill of skills) {
-    for (const target of placement.targets) {
-      if (placement.skip?.(skill, target)) continue;
+    const targets = placement.targets.filter((target) => !placement.skip?.(skill, target));
+    // Copy mode has no shared .agents/skills copy to fall back on, so when every
+    // target would be skipped for a missing project directory, create them
+    // instead of installing nowhere (#2058).
+    const createAllRoots =
+      placement.mode === 'copy' &&
+      targets.every(({ agent }) =>
+        shouldSkipProjectAgentDir(agent, placement.global, cwd, createsRoot(agent))
+      );
+    for (const target of targets) {
       const { agent, subagent } = target;
       const installOptions = {
         global: placement.global,
         cwd: placement.cwd,
         mode: placement.mode,
         eveSubagent: subagent,
-        createMissingAgentRoot: placement.createMissingAgentRoot?.(agent) ?? false,
+        createMissingAgentRoot: createAllRoots || createsRoot(agent),
       };
       let result;
       if (isWellKnownSourceSkill(skill)) {
@@ -1890,7 +1927,11 @@ export async function installToTargets(
         // Blob-based install: write files from snapshot
         const blobSkill = skill as BlobSkill;
         result = await installBlobSkillForAgent(
-          { installName: blobSkill.name, files: blobSkill.files },
+          {
+            installName: blobSkill.name,
+            files: blobSkill.files,
+            executables: blobSkill.executables,
+          },
           agent,
           installOptions
         );
@@ -3065,9 +3106,14 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
 
     // Surface an unusable lock before touching disk rather than after installing.
     if (!installGlobally) await readLocalLock();
+    const updateNotice = jsonMode
+      ? Promise.resolve(null)
+      : startUpdateNotice(installGlobally, selectedSkills);
 
     // Only prompt for install mode when a symlink would actually mean something.
-    let installMode: InstallMode = options.copy ? 'copy' : defaultInstallMode(installTargets);
+    let installMode: InstallMode = options.copy
+      ? 'copy'
+      : defaultInstallMode(installTargets, installGlobally);
 
     if (!options.copy && !options.yes && installMode === 'symlink') {
       const modeChoice = await p.select({
@@ -3091,7 +3137,8 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     }
     // Recorded only when chosen: otherwise `update` derives the same mode from its targets.
     const lockedInstallMode =
-      installMode === 'copy' && (options.copy || defaultInstallMode(installTargets) === 'symlink')
+      installMode === 'copy' &&
+      (options.copy || defaultInstallMode(installTargets, installGlobally) === 'symlink')
         ? { installMode: 'copy' as const }
         : {};
 
@@ -3401,16 +3448,20 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
           });
           continue;
         }
+        // A skipped copy target has no files at its path; report one that was written.
+        const writtenResult =
+          skillResults.find((r) => r.skipReason !== 'missing-agent-project-directory') ??
+          skillResults[0];
         jsonResults.push({
           name,
           status: 'installed',
           source: jsonSource,
           ref: parsed.ref ?? null,
           hash: installedSkillHashes.get(name) ?? null,
-          path: skillResults[0]?.canonicalPath ?? skillResults[0]?.path,
+          path: writtenResult?.canonicalPath ?? writtenResult?.path,
           scope: installGlobally ? 'global' : 'project',
           agents: skillResults.filter((r) => !r.skipped).map((r) => r.agent),
-          mode: skillResults[0]?.mode ?? installMode,
+          mode: writtenResult?.mode ?? installMode,
           security: buildJsonSecurity(auditDataForJson, name, ownerRepoForAudit),
           ...(resolved.blobFallback && { fallback: resolved.blobFallback }),
         });
@@ -3459,15 +3510,7 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
 
           if (firstResult.mode === 'copy') {
             // Copy mode: show skill name and list all agent paths
-            resultLines.push(`${pc.green('✓')} ${entry.skill} ${pc.dim('(copied)')}`);
-            const shortPathsSet = new Set<string>();
-            for (const r of skillResults) {
-              const shortPath = shortenPath(r.path, cwd);
-              if (!shortPathsSet.has(shortPath)) {
-                shortPathsSet.add(shortPath);
-                resultLines.push(`  ${pc.dim('→')} ${shortPath}`);
-              }
-            }
+            resultLines.push(...buildCopyResultLines(entry.skill, skillResults, cwd));
           } else {
             // Symlink mode: show canonical path and universal/symlinked agents
             if (firstResult.canonicalPath) {
@@ -3523,9 +3566,11 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
       for (const r of failed) {
         p.log.message(`  ${pc.red('✗')} ${r.skill} → ${r.agent}: ${pc.dim(r.error)}`);
       }
+      process.exitCode = 1;
     }
 
     warnCategoryConflicts(categoryConflicts);
+    await printUpdateNotice(updateNotice);
 
     console.log();
     p.outro(
@@ -3559,6 +3604,24 @@ export async function runAdd(args: string[], options: AddOptions = {}): Promise<
     restoreStdout();
     await cleanup(tempDir);
   }
+}
+
+/**
+ * Start checking whether the other skills in the scope being installed into
+ * have upstream updates. It runs while the install does; the skills being
+ * installed are left out because their lock entries are about to be rewritten.
+ */
+function startUpdateNotice(
+  global: boolean,
+  installing: Array<{ name: string; installName?: string }>
+): Promise<string | null> {
+  const exclude = installing.flatMap((skill) => [skill.name, skill.installName ?? skill.name]);
+  return getUpdateNotice(global, { exclude }).catch(() => null);
+}
+
+async function printUpdateNotice(pending: Promise<string | null>): Promise<void> {
+  const notice = await pending;
+  if (notice) p.log.info(notice);
 }
 
 // Cleanup helper
