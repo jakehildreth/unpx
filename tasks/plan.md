@@ -6,7 +6,7 @@ Task tracker: **GitHub Issues** on `jakehildreth/unpx`, one issue per task. The 
 
 ## Overview
 
-A single static Go binary, `unpx`, invoked as `unpx skills <command>` — a byte-level invocation-parity replacement for `npx skills` (vercel-labs/skills @ `57217cf`) with no Node, npm, or git dependency for the common path. V1 ships ten commands (`add`, `remove`, `list`, `update`, `check`, `find`, `use`, `init`, `import`, plus `help`/`version`), its own lock files, read-only upstream lock readers, HTTP-only fetching, and a six-target attested release pipeline.
+A single static Go binary, `unpx`, invoked as `unpx skills <command>` — a byte-level invocation-parity replacement for `npx skills` (vercel-labs/skills, vendored at the commit in `gen/upstream/PIN`) with no Node, npm, or git dependency for the common path. V1 ships ten commands (`add`, `remove`, `list`, `update`, `check`, `find`, `use`, `init`, `import`, plus `help`/`version`), its own lock files, read-only upstream lock readers, HTTP-only fetching, and a six-target attested release pipeline.
 
 ## Architecture Decisions
 
@@ -82,25 +82,25 @@ Ordered index of GitHub Issues, one issue per task.
 - [ ] Review with Jake before proceeding
 
 ### Phase 4: Remaining commands (M3–M6)
-- [ ] Task 11: M3 — `remove` / `list` / `init` → [#11](https://github.com/jakehildreth/unpx/issues/11)
-- [ ] Task 12: M4 — `update` / `check` incl. Windows junction repair test → [#12](https://github.com/jakehildreth/unpx/issues/12)
-- [ ] Task 13: M5 — `find` (fake HTTP server) / `use` → [#13](https://github.com/jakehildreth/unpx/issues/13)
-- [ ] Task 14: M6 — `import` → [#14](https://github.com/jakehildreth/unpx/issues/14)
+- [x] Task 11: M3 — `remove` / `list` / `init` → [#11](https://github.com/jakehildreth/unpx/issues/11)
+- [x] Task 12: M4 — `update` / `check` incl. Windows junction repair test → [#12](https://github.com/jakehildreth/unpx/issues/12)
+- [x] Task 13: M5 — `find` (fake HTTP server) / `use` → [#13](https://github.com/jakehildreth/unpx/issues/13)
+- [x] Task 14: M6 — `import` → [#14](https://github.com/jakehildreth/unpx/issues/14)
 
 ### Checkpoint: Commands complete
 - [ ] Parity table complete for all in-scope commands
 - [ ] Review with Jake before proceeding
 
 ### Phase 5: Ship (M7)
-- [ ] Task 15: M7a — release workflow, six targets, CalVer tags, checksums, attestations → [#15](https://github.com/jakehildreth/unpx/issues/15)
-- [ ] Task 16: M7b — install.sh / install.ps1 with SHA-256 verification + README attestation docs → [#16](https://github.com/jakehildreth/unpx/issues/16)
-- [ ] Task 17: M7c — version check (HEAD releases/latest, 1s timeout, CalVer compare, env var) → [#17](https://github.com/jakehildreth/unpx/issues/17)
+- [x] Task 15: M7a — release workflow, six targets, CalVer tags, checksums, attestations → [#15](https://github.com/jakehildreth/unpx/issues/15)
+- [x] Task 16: M7b — install.sh / install.ps1 with SHA-256 verification + README attestation docs → [#16](https://github.com/jakehildreth/unpx/issues/16)
+- [x] Task 17: M7c — version check (HEAD releases/latest, 1s timeout, CalVer compare, env var) → [#17](https://github.com/jakehildreth/unpx/issues/17)
 
 ### Checkpoint: Releasable
 - [ ] Tagged release produces 6 attested binaries; install scripts verified on clean machines per OS family
 
 ### Phase 6: Upstream watch (M8)
-- [ ] Task 18: M8 — daily upstream diff job + regeneration PR → [#18](https://github.com/jakehildreth/unpx/issues/18)
+- [x] Task 18: M8 — daily upstream diff job + regeneration PR → [#18](https://github.com/jakehildreth/unpx/issues/18)
 
 ### Checkpoint: Complete
 - [ ] All spec Success Criteria met
