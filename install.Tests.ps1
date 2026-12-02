@@ -83,11 +83,15 @@ Describe 'install.ps1' {
         It 'uses LOCALAPPDATA\Programs\unpx when set' {
             $local = Join-Path $TestDrive 'lappdata'
             $env:LOCALAPPDATA = $local
+            # No bin-dir override here: the script persists the default dir to
+            # the user PATH on Windows. Save and restore it.
+            $savedUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
             try {
                 & $Script:LocalScript -TargetOS windows -TargetArch amd64 -Tag '2099.1.10100'
                 Test-Path (Join-Path $local 'Programs\unpx\unpx.exe') | Should -BeTrue
             } finally {
                 Remove-Item env:LOCALAPPDATA -ErrorAction SilentlyContinue
+                [Environment]::SetEnvironmentVariable('Path', $savedUserPath, 'User')
             }
         }
         It 'falls back to ~/.local/bin when LOCALAPPDATA is absent (the release-day bug)' {
@@ -183,10 +187,14 @@ Describe 'install.ps1' {
             # The default-dir case must still persist: that is the feature.
             # Windows writes the user PATH; other OSes write the shell profile
             # (SetEnvironmentVariable('User') is a no-op off Windows).
-            $default = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs/unpx' } else { Join-Path $HOME '.local/bin' }
+            # Target the host OS so the script's persistence branch matches
+            # the assertion below: TargetOS windows writes the user PATH;
+            # anything else writes the shell profile.
+            $isWindowsTarget = $IsWindows
+            $targetOS = if ($isWindowsTarget) { 'windows' } else { 'linux' }
+            $default = if ($targetOS -eq 'windows') { Join-Path $env:LOCALAPPDATA 'Programs/unpx' } else { Join-Path $HOME '.local/bin' }
             $script:savedBin = $null
             if (Test-Path $default) { $script:savedBin = Join-Path $TestDrive 'saved-bin'; Move-Item $default $script:savedBin }
-            $isWindowsTarget = $IsWindows
             $script:profileBackups = @{}
             if (-not $isWindowsTarget) {
                 foreach ($p in '.zprofile', '.bash_profile', '.bashrc', '.profile') {
@@ -199,7 +207,7 @@ Describe 'install.ps1' {
                 }
             }
             try {
-                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
+                & $Script:LocalScript -TargetOS $targetOS -TargetArch amd64 -Tag '2099.1.10100'
                 if ($isWindowsTarget) {
                     $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
                     ($userPath -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Contain $default
