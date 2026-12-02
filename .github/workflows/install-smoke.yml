@@ -1,0 +1,47 @@
+name: install-smoke
+
+# Verifies install.sh / install.ps1 end to end against the latest published
+# release on clean runner machines per OS family. Runs on every release,
+# daily, and on demand. Runner images are clean machines by definition: this
+# is the "install scripts verified on clean machines" checkpoint.
+on:
+  release:
+    types: [published]
+  schedule:
+    - cron: '17 5 * * *'
+  workflow_dispatch:
+
+jobs:
+  install:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: install via install.sh
+        if: runner.os != 'Windows'
+        run: |
+          UNPX_BIN_DIR="$RUNNER_TEMP/unpx-bin" sh ./install.sh
+          "$RUNNER_TEMP/unpx-bin/unpx" --version
+
+      - name: install via install.ps1
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./install.ps1 -BinDirOverride "$env:RUNNER_TEMP/unpx-bin"
+          & "$env:RUNNER_TEMP/unpx-bin/unpx.exe" --version
+
+      - name: verify attestation
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            bin="$RUNNER_TEMP/unpx-bin/unpx.exe"
+          else
+            bin="$RUNNER_TEMP/unpx-bin/unpx"
+          fi
+          gh attestation verify "$bin" --repo jakehildreth/unpx

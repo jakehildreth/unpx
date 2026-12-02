@@ -133,17 +133,38 @@ try {
     if ($TargetOS -ne 'windows') { chmod +x $Dest }
     Write-Host "installed $Dest"
 
-    # Persist BinDir on the user PATH and update this session. Separator
-    # is ';' on Windows, ':' elsewhere.
-    $Sep = if ($TargetOS -eq 'windows') { ';' } else { ':' }
-    $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-    if (-not ($UserPath -and ($UserPath -split [regex]::Escape($Sep)) -contains $BinDir)) {
-        $NewUserPath = if ($UserPath) { "$UserPath$Sep$BinDir" } else { $BinDir }
-        [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
-        Write-Host "added $BinDir to the user PATH (new terminals pick it up)"
-    }
-    if (-not (($env:Path -split [regex]::Escape($Sep)) -contains $BinDir)) {
-        $env:Path = "$env:Path$Sep$BinDir"
+    # Persist BinDir on the user PATH and update this session. Skipped when
+    # -BinDirOverride or UNPX_BIN_DIR overrides the install dir: overrides
+    # are test/temporary seams, and persisting a throwaway dir pollutes the
+    # user PATH.
+    if (-not $BinDirOverride -and -not $env:UNPX_BIN_DIR) {
+        if ($TargetOS -eq 'windows') {
+            $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            if (-not ($UserPath -and ($UserPath -split [regex]::Escape(';')) -contains $BinDir)) {
+                $NewUserPath = if ($UserPath) { "$UserPath;$BinDir" } else { $BinDir }
+                [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
+                Write-Host "added $BinDir to the user PATH (new terminals pick it up)"
+            }
+        } else {
+            # [Environment]::SetEnvironmentVariable('User') is a no-op off
+            # Windows (.NET behavior), so persist via the shell profile like
+            # install.sh does.
+            $ShellName = [IO.Path]::GetFileName((Get-Item "/proc/$$/cmdline" -ErrorAction SilentlyContinue).Name)
+            if (-not $ShellName) { $ShellName = [IO.Path]::GetFileName($env:SHELL) }
+            $ProfilePath = switch ($ShellName) {
+                'zsh'  { Join-Path $HOME '.zprofile' }
+                'bash' { if (Test-Path (Join-Path $HOME '.bash_profile')) { Join-Path $HOME '.bash_profile' } else { Join-Path $HOME '.bashrc' } }
+                default { Join-Path $HOME '.profile' }
+            }
+            $Line = "export PATH=""`$PATH:$BinDir"""
+            if (-not (Test-Path $ProfilePath) -or -not (Select-String -Path $ProfilePath -SimpleMatch $BinDir -Quiet)) {
+                Add-Content -Path $ProfilePath -Value "`n# unpx`n$Line"
+                Write-Host "added $BinDir to PATH in $ProfilePath"
+            }
+        }
+        if (-not (($env:Path -split [regex]::Escape([IO.Path]::PathSeparator)) -contains $BinDir)) {
+            $env:Path = "$env:Path$([IO.Path]::PathSeparator)$BinDir"
+        }
     }
     Write-Host "verify: gh attestation verify $Dest --repo $Repo"
 } finally {
