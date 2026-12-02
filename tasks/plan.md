@@ -6,7 +6,7 @@ Task tracker: **GitHub Issues** on `jakehildreth/unpx`, one issue per task. The 
 
 ## Overview
 
-A single static Go binary, `unpx`, invoked as `unpx skills <command>` — a byte-level invocation-parity replacement for `npx skills` (vercel-labs/skills @ `57217cf`) with no Node, npm, or git dependency for the common path. V1 ships ten commands (`add`, `remove`, `list`, `update`, `check`, `find`, `use`, `init`, `import`, plus `help`/`version`), its own lock files, read-only upstream lock readers, HTTP-only fetching, and a six-target attested release pipeline.
+A single static Go binary, `unpx`, invoked as `unpx skills <command>` — a byte-level invocation-parity replacement for `npx skills` (vercel-labs/skills, vendored at the commit in `gen/upstream/PIN`) with no Node, npm, or git dependency for the common path. V1 ships ten commands (`add`, `remove`, `list`, `update`, `check`, `find`, `use`, `init`, `import`, plus `help`/`version`), its own lock files, read-only upstream lock readers, HTTP-only fetching, and a six-target attested release pipeline.
 
 ## Architecture Decisions
 

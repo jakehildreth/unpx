@@ -1,10 +1,10 @@
-# Parity with `npx skills` @ 57217cf
+# Parity with `npx skills` at the pinned commit (see `gen/upstream/PIN`)
 
 One table per command. Each flag/alias is **implemented** or **excluded**
 with a reason. New upstream flags after the pin are parity gaps and are
 tracked here when the M8 watch job reports them.
 
-Upstream reference: `gen/upstream/` at the pinned commit `57217cf`.
+Upstream reference: `gen/upstream/` at the commit in `gen/upstream/PIN`.
 
 ## Invocation
 

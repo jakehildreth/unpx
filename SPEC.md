@@ -2,7 +2,7 @@
 
 `unpx` is a standalone, cross-platform replacement for `npx skills` (vercel-labs/skills). It is a single Go binary with no runtime dependency: no Node, no npm, no `git` for the common path.
 
-**Upstream reference commit:** `vercel-labs/skills` at `57217cf` (2026-11-17). Read upstream behavior from that commit, not from memory. The upstream source is the single source of truth for flags, aliases, prompts, and on-disk layout.
+**Upstream reference commit:** `vercel-labs/skills` at the commit recorded in `gen/upstream/PIN`. Read upstream behavior from the vendored sources, not from memory. The upstream source is the single source of truth for flags, aliases, prompts, and on-disk layout.
 
 ---
 
@@ -234,7 +234,7 @@ Fetch mechanics parity note: `use` fetches via the same HTTP archive path as `ad
 
 ## Flag Parity Rulings
 
-Flags and aliases match upstream exactly (verified at `57217cf`), with three rulings:
+Flags and aliases match upstream exactly (verified against the vendored sources), with three rulings:
 
 | Flag | Ruling |
 |---|---|
@@ -242,7 +242,7 @@ Flags and aliases match upstream exactly (verified at `57217cf`), with three rul
 | `--metadata` (`add`) | Rejected: "unpx has no telemetry; `--metadata` is not supported", exit 2. Silently dropping data a script intended to record is worse than a loud error. |
 | `--subagent` (`add`) | Deferred: excluded-with-reason in parity.md (Eve-subagent machinery, one agent's feature). |
 
-Full per-command flag inventory (upstream @ `57217cf`):
+Full per-command flag inventory (upstream at the pinned commit):
 
 - `add`: `-g/--global`, `-y/--yes`, `-l/--list`, `--all`, `-a/--agent`, `-s/--skill`, `--metadata`, `--full-depth`, `--json`, `--copy`, `--subagent`, `--rename`
 - `remove`: `-g`, `-y`, `--all`, `-s/--skill`, `-a/--agent`
@@ -257,7 +257,7 @@ New upstream flags after the pin are parity gaps, tracked in `docs/parity.md`.
 
 ## `use` Command
 
-At parity with upstream `src/use.ts` @ `57217cf`:
+At parity with upstream `src/use.ts` at the pinned commit:
 
 1. Fetch the source to a temp dir (`<os-tmp>/skills-use-*`), via the v1 HTTP fetchers.
 2. Select one skill via `-s/--skill` or the `#ref@skill` fragment.
@@ -411,7 +411,7 @@ None. Section 5 of the previous draft (assumptions) is fully resolved: flags/ali
 
 ## Reference
 
-### Upstream behavior that shapes unpx (verified @ `57217cf`)
+### Upstream behavior that shapes unpx (verified against the pinned commit)
 
 | Upstream command | Reads | Effect on skills that unpx installed |
 |---|---|---|
