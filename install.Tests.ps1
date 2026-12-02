@@ -95,6 +95,17 @@ Describe 'install.ps1' {
             $savedL = $env:LOCALAPPDATA
             Remove-Item env:UNPX_BIN_DIR -ErrorAction SilentlyContinue
             Remove-Item env:LOCALAPPDATA -ErrorAction SilentlyContinue
+            # The script now persists PATH to the shell profile off-Windows;
+            # back up every known profile and restore afterwards.
+            $profileBackups = @{}
+            foreach ($p in '.zprofile', '.bash_profile', '.bashrc', '.profile') {
+                $full = Join-Path $HOME $p
+                if (Test-Path $full) {
+                    $bak = Join-Path $TestDrive ("fallback-" + $p + '.bak')
+                    Copy-Item $full $bak
+                    $profileBackups[$full] = $bak
+                }
+            }
             try {
                 & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
                 Test-Path (Join-Path $HOME '.local/bin/unpx') | Should -BeTrue
@@ -102,6 +113,14 @@ Describe 'install.ps1' {
                 if ($savedU) { $env:UNPX_BIN_DIR = $savedU }
                 if ($savedL) { $env:LOCALAPPDATA = $savedL }
                 Remove-Item (Join-Path $HOME '.local/bin/unpx') -ErrorAction SilentlyContinue
+                foreach ($p in '.zprofile', '.bash_profile', '.bashrc', '.profile') {
+                    $full = Join-Path $HOME $p
+                    if ($profileBackups.ContainsKey($full)) {
+                        Copy-Item $profileBackups[$full] $full -Force
+                    } elseif (Test-Path $full) {
+                        Remove-Item $full -Force
+                    }
+                }
             }
         }
         It 'UNPX_BIN_DIR overrides the default' {
@@ -132,6 +151,75 @@ Describe 'install.ps1' {
             $bin = Join-Path $TestDrive 'bin-bad'
             try { & $badScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $bin 2>$null } catch { }
             Test-Path (Join-Path $bin 'unpx') | Should -BeFalse
+        }
+    }
+
+    Context 'PATH persistence' {
+        BeforeEach {
+            $script:bin = Join-Path $TestDrive ("bin-" + [Guid]::NewGuid().ToString('N'))
+            $script:savedUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        }
+        AfterEach {
+            [Environment]::SetEnvironmentVariable('Path', $script:savedUserPath, 'User')
+        }
+        It 'does not persist BinDirOverride to the user PATH' {
+            # Regression: overrides are test seams; persisting a throwaway dir
+            # pollutes the user PATH for every future session.
+            & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            ($userPath -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Not -Contain $script:bin
+        }
+        It 'does not persist UNPX_BIN_DIR to the user PATH' {
+            $env:UNPX_BIN_DIR = $script:bin
+            try {
+                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
+                $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+                ($userPath -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Not -Contain $script:bin
+            } finally {
+                Remove-Item env:UNPX_BIN_DIR -ErrorAction SilentlyContinue
+            }
+        }
+        It 'persists the default install dir for future shells' {
+            # The default-dir case must still persist: that is the feature.
+            # Windows writes the user PATH; other OSes write the shell profile
+            # (SetEnvironmentVariable('User') is a no-op off Windows).
+            $default = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs/unpx' } else { Join-Path $HOME '.local/bin' }
+            $script:savedBin = $null
+            if (Test-Path $default) { $script:savedBin = Join-Path $TestDrive 'saved-bin'; Move-Item $default $script:savedBin }
+            $isWindowsTarget = $IsWindows
+            $script:profileBackups = @{}
+            if (-not $isWindowsTarget) {
+                foreach ($p in '.zprofile', '.bash_profile', '.bashrc', '.profile') {
+                    $full = Join-Path $HOME $p
+                    if (Test-Path $full) {
+                        $bak = Join-Path $TestDrive ($p + '.bak')
+                        Copy-Item $full $bak
+                        $script:profileBackups[$full] = $bak
+                    }
+                }
+            }
+            try {
+                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
+                if ($isWindowsTarget) {
+                    $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+                    ($userPath -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Contain $default
+                } else {
+                    $profiles = '.zprofile', '.bash_profile', '.bashrc', '.profile' | ForEach-Object { Join-Path $HOME $_ } | Where-Object { Test-Path $_ }
+                    $hit = $profiles | Where-Object { Select-String -Path $_ -SimpleMatch $default -Quiet } | Select-Object -First 1
+                    $hit | Should -Not -BeNullOrEmpty
+                }
+            } finally {
+                Remove-Item $default -Recurse -Force -ErrorAction SilentlyContinue
+                if ($script:savedBin) { Move-Item $script:savedBin $default }
+                foreach ($p in '.zprofile', '.bash_profile', '.bashrc', '.profile') {
+                    $full = Join-Path $HOME $p
+                    if ($script:profileBackups.ContainsKey($full)) {
+                        Copy-Item $script:profileBackups[$full] $full -Force
+                    } elseif (Test-Path $full) {
+                        Remove-Item $full -Force
+                    }
+                }
+            }
         }
     }
 }
