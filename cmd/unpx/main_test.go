@@ -24,6 +24,11 @@ func TestSkillsGroupRequired(t *testing.T) {
 		{name: "bare version", args: []string{"--version"}, wantErr: false},
 		{name: "command without skills group", args: []string{"list"}, wantErr: true},
 		{name: "unknown group", args: []string{"foo", "list"}, wantErr: true},
+		{name: "skills@latest acts as skills", args: []string{"skills@latest", "list"}, wantErr: false},
+		{name: "skills@latest bare", args: []string{"skills@latest"}, wantErr: false},
+		{name: "skills with pinned version rejected", args: []string{"skills@1.2.3", "list"}, wantErr: true},
+		{name: "skills with arbitrary tag rejected", args: []string{"skills@next", "list"}, wantErr: true},
+		{name: "skills with empty tag rejected", args: []string{"skills@", "list"}, wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

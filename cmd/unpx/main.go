@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strings"
 	"unpx/internal/cli"
 
 	versioncheck "unpx/internal/version"
@@ -23,11 +24,13 @@ func validateInvocation(args []string) error {
 		return errors.New("missing command: usage is unpx skills <command>")
 	}
 	switch args[0] {
-	case "skills", "--help", "-h", "--version", "-v":
+	case "skills", "skills@latest", "--help", "-h", "--version", "-v":
 		return nil
-	default:
-		return fmt.Errorf("unknown invocation %q: usage is unpx skills <command>", args[0])
 	}
+	if strings.HasPrefix(args[0], "skills@") {
+		return fmt.Errorf("unpx does not support version pinning %q: instead, use \"skills\" or \"skills@latest\"", args[0])
+	}
+	return fmt.Errorf("unknown invocation %q: usage is unpx skills <command>", args[0])
 }
 
 func main() {
