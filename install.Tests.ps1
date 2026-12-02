@@ -82,6 +82,7 @@ Describe 'install.ps1' {
     Context 'install dir defaults' {
         It 'uses LOCALAPPDATA\Programs\unpx when set' {
             $local = Join-Path $TestDrive 'lappdata'
+            $savedL = $env:LOCALAPPDATA
             $env:LOCALAPPDATA = $local
             # No bin-dir override here: the script persists the default dir to
             # the user PATH on Windows. Save and restore it.
@@ -90,7 +91,7 @@ Describe 'install.ps1' {
                 & $Script:LocalScript -TargetOS windows -TargetArch amd64 -Tag '2099.1.10100'
                 Test-Path (Join-Path $local 'Programs\unpx\unpx.exe') | Should -BeTrue
             } finally {
-                Remove-Item env:LOCALAPPDATA -ErrorAction SilentlyContinue
+                if ($savedL) { $env:LOCALAPPDATA = $savedL } else { Remove-Item env:LOCALAPPDATA -ErrorAction SilentlyContinue }
                 [Environment]::SetEnvironmentVariable('Path', $savedUserPath, 'User')
             }
         }
@@ -192,7 +193,7 @@ Describe 'install.ps1' {
             # anything else writes the shell profile.
             $isWindowsTarget = $IsWindows
             $targetOS = if ($isWindowsTarget) { 'windows' } else { 'linux' }
-            $default = if ($targetOS -eq 'windows') { Join-Path $env:LOCALAPPDATA 'Programs/unpx' } else { Join-Path $HOME '.local/bin' }
+            $default = if ($targetOS -eq 'windows' -and $env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs/unpx' } elseif ($targetOS -eq 'windows') { Join-Path $HOME 'AppData/Local/Programs/unpx' } else { Join-Path $HOME '.local/bin' }
             $script:savedBin = $null
             if (Test-Path $default) { $script:savedBin = Join-Path $TestDrive 'saved-bin'; Move-Item $default $script:savedBin }
             $script:profileBackups = @{}
