@@ -11,6 +11,7 @@ Upstream reference: `gen/upstream/` at the pinned commit `57217cf`.
 | Upstream | unpx | Status |
 |---|---|---|
 | `npx skills <command>` | `unpx skills <command>` | implemented |
+| `npx skills@latest <command>` | `unpx skills@latest <command>` | implemented | `@latest` accepted and ignored (npx strips it before the binary sees it; unpx matches the user-visible result). Any other `skills@<tag>` is rejected with exit 2. |
 | `skills --help` | `unpx --help`, `unpx skills --help` | implemented |
 | `skills --version` | `unpx --version`, `unpx skills --version` | implemented |
 
