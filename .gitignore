@@ -18,3 +18,7 @@ Lib/Core/*
 
 # macOS
 .DS_Store
+
+# Local build artifacts
+/unpx
+/unpx.exe
