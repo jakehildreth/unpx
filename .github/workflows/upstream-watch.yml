@@ -1,8 +1,9 @@
 name: upstream-watch
 
 # Daily diff of the vendored gen/upstream/ files against upstream's newest
-# main (SPEC.md M8). On a change, regenerate the agent table, update the PIN
-# file, and open a PR. The pin moves only through that reviewed PR.
+# main (SPEC.md M8). On a change, stage the new src/ tree as a snapshot,
+# validate it (generator + build + tests) before swapping it in, update the
+# PIN file, and open a PR. The pin moves only through that reviewed PR.
 
 on:
   schedule:
@@ -47,36 +48,69 @@ jobs:
         if: steps.pin.outputs.changed == 'true'
         run: |
           # Report which vendored files differ at the new commit (log only;
-          # the re-vendor step below is authoritative).
+          # the snapshot swap below is authoritative).
           gh api "repos/vercel-labs/skills/compare/${{ steps.pin.outputs.pinned }}...${{ steps.upstream.outputs.sha }}" \
             --jq '.files[].filename' | grep '^src/' || true
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: re-vendor upstream sources
+      - name: stage new snapshot
         if: steps.pin.outputs.changed == 'true'
         run: |
           set -e
           sha="${{ steps.upstream.outputs.sha }}"
-          for f in $(cd gen/upstream && find . -name '*.ts' -type f | sed 's|^\./||'); do
-            code=$(curl -s -o "gen/upstream/$f" -w '%{http_code}' \
+          rm -rf gen/upstream.new
+          mkdir -p gen/upstream.new
+          # Enumerate the upstream tree so moves, additions, and deletions are
+          # all followed. The old per-local-file loop could only express
+          # content changes; a move looked like a deletion and half-mutated
+          # the tree before the generator crashed.
+          curl -sf "https://api.github.com/repos/vercel-labs/skills/git/trees/${sha}?recursive=1" \
+            | jq -r '.tree[] | select(.type=="blob") | select(.path | startswith("src/") and endswith(".ts")) | .path[4:]' \
+            > /tmp/files.txt
+          while IFS= read -r f; do
+            mkdir -p "gen/upstream.new/$(dirname "$f")"
+            code=$(curl -s -o "gen/upstream.new/$f" -w '%{http_code}' \
               "https://raw.githubusercontent.com/vercel-labs/skills/${sha}/src/${f}")
-            if [ "$code" = 404 ]; then
-              rm "gen/upstream/$f"
-              echo "removed $f (gone upstream)"
-            elif [ "$code" != 200 ]; then
+            if [ "$code" != 200 ]; then
               echo "failed to fetch $f: HTTP $code" >&2
               exit 1
             fi
-          done
-          echo "${{ steps.upstream.outputs.short }}" > gen/upstream/PIN
+          done < /tmp/files.txt
+          # Alias: the agent table lives at src/agents/definitions.ts since
+          # upstream 6de9f49 reorganized src into scoped folders, but
+          # gen_agents.go reads flat agents.ts. Mirror whichever layout
+          # upstream ships into the other, so the generator and generated
+          # file stay byte-stable for the same vendored input (SPEC.md,
+          # Decision 16).
+          if [ ! -f gen/upstream.new/agents.ts ] && [ -f gen/upstream.new/agents/definitions.ts ]; then
+            cp gen/upstream.new/agents/definitions.ts gen/upstream.new/agents.ts
+          elif [ -f gen/upstream.new/agents.ts ] && [ ! -d gen/upstream.new/agents ]; then
+            mkdir -p gen/upstream.new/agents
+            cp gen/upstream.new/agents.ts gen/upstream.new/agents/definitions.ts
+          fi
+          echo "${{ steps.upstream.outputs.short }}" > gen/upstream.new/PIN
+          cp gen/upstream/NOTICE gen/upstream.new/
+          if ! diff -rq --exclude=PIN gen/upstream gen/upstream.new > /tmp/swap-diff.txt; then
+            echo "vendored content changes:"
+            cat /tmp/swap-diff.txt
+          else
+            echo "vendored content identical to current snapshot"
+          fi
 
-      - name: regenerate agent table
+      - name: validate staged snapshot
         if: steps.pin.outputs.changed == 'true'
         run: |
+          set -e
+          mv gen/upstream gen/upstream.old
+          mv gen/upstream.new gen/upstream
           go run gen/gen_agents.go
           go build ./...
           go test -race ./internal/agents/ ./internal/cli/
+          # Validation passed; drop the old snapshot. On any failure above the
+          # run aborts with gen/upstream.old intact for inspection and the PIN
+          # unmoved.
+          rm -rf gen/upstream.old
 
       - name: open PR
         if: steps.pin.outputs.changed == 'true'
@@ -94,7 +128,7 @@ jobs:
           fi
           git commit -m "chore(gen): bump vendored upstream to ${{ steps.upstream.outputs.short }}
 
-          - gen/upstream: re-vendored src/*.ts from vercel-labs/skills @ ${{ steps.upstream.outputs.sha }}
+          - gen/upstream: snapshot-swapped with src/**/*.ts tree from vercel-labs/skills @ ${{ steps.upstream.outputs.sha }}
           - PIN: ${{ steps.pin.outputs.pinned }} -> ${{ steps.upstream.outputs.short }}
           - internal/agents/table.go: regenerated from the new agents.ts"
           git push -u origin "$branch"
@@ -107,3 +141,39 @@ jobs:
 
           Review the diff, then merge to move the pin. The pin moves only through this reviewed PR (SPEC.md M8)." \
             --base main --head "$branch"
+
+      - name: email notification via Resend
+        if: steps.pin.outputs.changed == 'true'
+        env:
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          # The PR step exits 0 early when content is identical; skip then too.
+          pr_url=$(gh pr view "chore/upstream-pin-${{ steps.upstream.outputs.short }}" \
+            --json url --jq .url 2>/dev/null) || {
+            echo "no PR opened (identical content); skipping email"
+            exit 0
+          }
+          jq -n \
+            --arg from "unpx-ci@gilmour.ltd" \
+            --arg to "jakehildreth@gmail.com" \
+            --arg subject "unpx: upstream changed (${{ steps.pin.outputs.pinned }} -> ${{ steps.upstream.outputs.short }})" \
+            --arg text "Daily upstream watch re-vendored vercel-labs/skills.
+
+          Pin: ${{ steps.pin.outputs.pinned }} -> ${{ steps.upstream.outputs.short }}
+          PR: ${pr_url}
+
+          Review the diff and merge to move the pin." \
+            '{from: $from, to: [$to], subject: $subject, text: $text}' > /tmp/email.json
+          code=$(curl -s -o /tmp/resend-resp.json -w '%{http_code}' \
+            -X POST https://api.resend.com/emails \
+            -H "Authorization: Bearer ${RESEND_API_KEY}" \
+            -H "Content-Type: application/json" \
+            -d @/tmp/email.json)
+          if [ "$code" -ge 300 ]; then
+            echo "Resend rejected the send (HTTP $code):" >&2
+            cat /tmp/resend-resp.json >&2
+            exit 1
+          fi
+          echo "email sent: $(jq -r .id /tmp/resend-resp.json)"
