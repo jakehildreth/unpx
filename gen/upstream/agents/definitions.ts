@@ -2,7 +2,7 @@ import { homedir, platform } from 'os';
 import { join } from 'path';
 import { existsSync, readFileSync, readdirSync } from 'fs';
 import { xdgConfig } from 'xdg-basedir';
-import type { AgentConfig, AgentType } from './types.ts';
+import type { AgentConfig, AgentType } from '../types.ts';
 
 const home = homedir();
 // Use xdg-basedir (not env-paths) to match OpenCode/Amp/Goose behavior on all platforms.
@@ -864,10 +864,6 @@ export async function detectInstalledAgents(cwd: string = process.cwd()): Promis
     }))
   );
   return results.filter((r) => r.installed).map((r) => r.type);
-}
-
-export function getAgentConfig(type: AgentType): AgentConfig {
-  return agents[type];
 }
 
 /**
