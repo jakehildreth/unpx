@@ -5,15 +5,16 @@ import { existsSync } from 'fs';
 import { isDeepStrictEqual } from 'node:util';
 import { glob, lstat, readdir, readFile, readlink, realpath, rm } from 'fs/promises';
 import { basename, dirname, join, posix, relative, resolve, sep } from 'path';
-import { parse as parseYaml } from 'yaml';
 import { shortenPath } from '../ui/format.ts';
 import { hasSkillMd, parseSkillMd } from '../skills/discovery.ts';
 import {
   installSkillForAgent,
+  getAgentBaseDir,
   getCanonicalPath,
   getCanonicalSkillsDir,
   getInstallPath,
   sanitizeName,
+  shouldSkipProjectAgentDir,
   type InstallMode,
 } from '../agents/installer.ts';
 import {
@@ -26,6 +27,7 @@ import {
 import { searchMultiselect } from '../ui/search-multiselect.ts';
 import {
   addSkillToLocalLock,
+  addSkillsToLocalLock,
   computeSkillFolderHash,
   frozenLockfileError,
   lockChangeReason,
@@ -37,7 +39,7 @@ import {
 import type { Skill, AgentType } from '../types.ts';
 import type { Diagnostic } from 'nostics';
 import { diagnostics, formatError, warn } from '../diagnostics.ts';
-import { parseCliArgs, throwFirstError } from './args.ts';
+import { verifyCliArgs } from './args.ts';
 import { track } from '../utils/telemetry.ts';
 import { isCI } from '../utils/ci.ts';
 import { detectAgent, getAgentType } from '../agents/detect.ts';
@@ -49,6 +51,17 @@ import {
   installFromSource,
   renameSkill,
 } from './add/pipeline.ts';
+import {
+  GITIGNORE_END_MARKER,
+  GITIGNORE_START_MARKER,
+  hasSymlinkParentDir,
+  updateSyncGitignore,
+  type GitignoreMode,
+  type SyncedSkillPath,
+} from '../utils/gitignore.ts';
+
+import { isAgentAllowed } from '../api/config.ts';
+import type { SkillsConfig } from '../api/types.ts';
 
 const isCancelled = (value: unknown): value is symbol => typeof value === 'symbol';
 
@@ -56,6 +69,7 @@ export interface SyncOptions {
   agent?: string[];
   yes?: boolean;
   copy?: boolean;
+  symlink?: boolean;
   dryRun?: boolean;
   cleanup?: boolean;
   include?: string[];
@@ -64,6 +78,11 @@ export interface SyncOptions {
   recursive?: boolean;
   /** Fail instead of changing skills-lock.json. Defaults to isCI(). */
   frozenLockfile?: boolean;
+  /** Manage `.gitignore` entries for synced skills. Defaults to config or `'auto'`. */
+  gitignore?: GitignoreMode;
+  noTelemetry?: boolean;
+  noConfig?: boolean;
+  config?: SkillsConfig;
 }
 
 /**
@@ -143,24 +162,29 @@ async function discoverPackageSkills(
     ];
   }
 
-  const skills: PackageSkill[] = [];
-  for (const dir of ['skills', 'dist/skills']) {
-    for (const name of await readdir(join(pkgDir, dir)).catch(() => [])) {
-      const skillDir = join(pkgDir, dir, name);
-      if (!(await hasSkillMd(skillDir))) continue;
-      const skill = await parseSkillMd(join(skillDir, 'SKILL.md'));
-      if (skill) {
-        skills.push({
+  const containerEntries = await Promise.all(
+    (['skills', 'dist/skills'] as const).map(async (dir) => ({
+      dir,
+      names: await readdir(join(pkgDir, dir)).catch(() => [] as string[]),
+    }))
+  );
+  const discovered = await Promise.all(
+    containerEntries.flatMap(({ dir, names }) =>
+      names.map(async (name): Promise<PackageSkill | null> => {
+        const skillDir = join(pkgDir, dir, name);
+        const skill = await parseSkillMd(join(skillDir, 'SKILL.md'), { silentMissing: true });
+        if (!skill) return null;
+        return {
           ...skill,
           packageName,
           packageVersion: pkg.version,
           skillPath: `${dir}/${name}/SKILL.md`,
           depth,
-        });
-      }
-    }
-  }
-  return skills;
+        };
+      })
+    )
+  );
+  return discovered.filter((s): s is PackageSkill => s !== null);
 }
 
 /**
@@ -248,7 +272,9 @@ async function findWorkspacePackages(cwd: string, pkg: PackageJson): Promise<str
     ...(Array.isArray(pkg.workspaces) ? pkg.workspaces : (pkg.workspaces?.packages ?? [])),
   ];
   try {
-    const pnpm: unknown = parseYaml(await readFile(join(cwd, 'pnpm-workspace.yaml'), 'utf-8'));
+    const rawWorkspace = await readFile(join(cwd, 'pnpm-workspace.yaml'), 'utf-8');
+    const { parse: parseYaml } = await import('yaml');
+    const pnpm: unknown = parseYaml(rawWorkspace);
     if (pnpm && typeof pnpm === 'object' && 'packages' in pnpm && Array.isArray(pnpm.packages)) {
       patterns.push(...pnpm.packages.filter((p) => typeof p === 'string'));
     }
@@ -389,10 +415,21 @@ function installedBySync(entry: LocalSkillLockEntry | undefined): boolean {
   return entry?.sourceType === 'node_modules' || entry?.via !== undefined;
 }
 
+async function matchesSyncHash(
+  dest: string,
+  lockEntry: LocalSkillLockEntry | undefined
+): Promise<boolean> {
+  if (!lockEntry?.computedHash && !lockEntry?.eveHash) return false;
+  const hash = await computeSkillFolderHash(dest).catch(() => undefined);
+  return hash !== undefined && (hash === lockEntry.computedHash || hash === lockEntry.eveHash);
+}
+
 /**
  * Why `dest` must not be touched, or null when it is free or already ours.
  * Sync owns a symlink whose target is in node_modules or is the canonical dir,
- * and a real directory whose lock entry sync wrote.
+ * and a real directory whose lock entry sync wrote. Non-ASCII folder names
+ * were previously mapped to `unnamed-skill`, so verify the directory hash
+ * before treating an existing non-ASCII directory as sync-owned.
  */
 async function foreignDestination(
   dest: string,
@@ -411,7 +448,11 @@ async function foreignDestination(
     if (isUnderNodeModules(target) || target === canonicalDir) return null;
     return `${shortenPath(dest, cwd)} is a symlink to ${shortenPath(target, cwd)}`;
   }
-  if (installedBySync(lockEntry)) return null;
+  if (installedBySync(lockEntry)) {
+    if (!/[^\x00-\x7f]/.test(basename(dest)) || (await matchesSyncHash(dest, lockEntry))) {
+      return null;
+    }
+  }
   return `${shortenPath(dest, cwd)} already exists and was not installed by sync`;
 }
 
@@ -430,8 +471,7 @@ async function isUnmanagedRepoDir(
   if (firstSegment.startsWith('.')) return false;
   const stats = await lstat(dest).catch(() => null);
   if (!stats || stats.isSymbolicLink()) return false;
-  const hash = await computeSkillFolderHash(dest).catch(() => undefined);
-  return hash === undefined || (hash !== lockEntry?.computedHash && hash !== lockEntry?.eveHash);
+  return !(await matchesSyncHash(dest, lockEntry));
 }
 
 async function linksIntoNodeModules(path: string): Promise<boolean> {
@@ -499,6 +539,37 @@ function findLockEntry(lock: LocalSkillLockFile, name: string): LocalSkillLockEn
 }
 
 /**
+ * Collect exact relative POSIX paths that `pruneStaleSkills` would remove,
+ * without deleting files or emitting warnings (used to preview `.gitignore`
+ * changes under `--dry-run`).
+ */
+async function findPrunablePaths(
+  cwd: string,
+  stale: StaleSkill[],
+  lock: LocalSkillLockFile
+): Promise<string[]> {
+  if (stale.length === 0) return [];
+  const canonicalBase = getCanonicalSkillsDir(false, cwd);
+  const allAgents = Object.keys(agents) as AgentType[];
+  const prunable: string[] = [];
+  for (const { name, lockKey: key } of stale) {
+    const lockEntry = key ? lock.skills[key] : undefined;
+    const canonicalDir = join(canonicalBase, name);
+    const destinations = new Set([
+      canonicalDir,
+      ...allAgents.map((agent) => getInstallPath(name, agent, { cwd })),
+    ]);
+    for (const dest of destinations) {
+      if (!(await lstat(dest).catch(() => null))) continue;
+      if (await foreignDestination(dest, canonicalDir, lockEntry, cwd)) continue;
+      if (dest !== canonicalDir && (await isUnmanagedRepoDir(dest, cwd, lockEntry))) continue;
+      prunable.push(relative(cwd, dest).split(sep).join('/'));
+    }
+  }
+  return prunable;
+}
+
+/**
  * Apply the confirmed cleanup to destinations sync owns.
  * Returns stale names skipped because their lock entry changed while waiting.
  */
@@ -525,11 +596,16 @@ async function pruneStaleSkills(
       ...allAgents.map((agent) => getInstallPath(name, agent, { cwd })),
     ]);
     for (const dest of destinations) {
-      if (await foreignDestination(dest, canonicalDir, lockEntry, cwd)) continue;
-      if (dest !== canonicalDir && (await isUnmanagedRepoDir(dest, cwd, lockEntry))) {
+      if (!(await lstat(dest).catch(() => null))) continue;
+      if (
+        dest !== canonicalDir &&
+        installedBySync(lockEntry) &&
+        (await isUnmanagedRepoDir(dest, cwd, lockEntry))
+      ) {
         warn(diagnostics.SKILLS_REMOVE_UNMANAGED_DIR_KEPT({ path: shortenPath(dest, cwd) }));
         continue;
       }
+      if (await foreignDestination(dest, canonicalDir, lockEntry, cwd)) continue;
       await rm(dest, { recursive: true, force: true });
     }
     if (key) {
@@ -708,6 +784,195 @@ function isRemoteInstalled(
     : request.skills.every((name) => installed.includes(sanitizeName(name)));
 }
 
+function getKnownSkillsDirs(cwd: string): Set<string> {
+  return new Set<string>([
+    relative(cwd, getCanonicalSkillsDir(false, cwd)).split(sep).join('/'),
+    ...Object.values(agents).map((a) => a.skillsDir.replace(/\/+$/, '')),
+  ]);
+}
+
+async function computePlannedGitignorePaths(
+  toInstall: readonly PackageSkill[],
+  cachedToInstall: ReadonlyArray<{ skill: Skill; agents: AgentType[] }>,
+  targetAgents: readonly AgentType[],
+  mode: InstallMode,
+  cwd: string
+): Promise<{ paths: SyncedSkillPath[]; skillNames: string[] }> {
+  const byPath = new Map<string, boolean>();
+  const skillNames = new Set<string>();
+  const addDest = async (dest: string, isDir: boolean) => {
+    if (await hasSymlinkParentDir(dest, cwd)) return;
+    const relPath = relative(cwd, dest).split(sep).join('/');
+    if (!relPath || relPath.startsWith('..')) return;
+    const existing = byPath.get(relPath);
+    byPath.set(relPath, existing === undefined ? isDir : existing && isDir);
+  };
+
+  for (const skill of toInstall) {
+    skillNames.add(sanitizeName(skill.name));
+    const canonicalDir = getCanonicalPath(skill.name, { cwd });
+    for (const agent of targetAgents) {
+      const agentMode = agent === 'eve' ? 'copy' : mode;
+      const skipAgentDir = shouldSkipProjectAgentDir(agent, false, cwd, agentMode === 'copy');
+      if (agentMode !== 'copy') {
+        await addDest(canonicalDir, false);
+      }
+      if (!skipAgentDir) {
+        await addDest(getInstallPath(skill.name, agent, { cwd }), agentMode === 'copy');
+      }
+    }
+  }
+
+  for (const { skill, agents: missing } of cachedToInstall) {
+    skillNames.add(sanitizeName(skill.name));
+    for (const agent of missing) {
+      await addDest(getInstallPath(skill.name, agent, { cwd }), false);
+    }
+  }
+
+  return {
+    paths: [...byPath.entries()].map(([relPath, isDir]) => ({ relPath, isDir })),
+    skillNames: [...skillNames],
+  };
+}
+
+async function reconcileSyncGitignore(params: {
+  cwd: string;
+  mode: GitignoreMode;
+  frozen: boolean;
+  dryRun: boolean;
+  fallbackLock: LocalSkillLockFile;
+  extraActiveSkills?: readonly string[];
+  prunedSkills?: readonly string[];
+  prunedPaths?: readonly string[];
+  plannedPaths?: readonly SyncedSkillPath[];
+}): Promise<void> {
+  const {
+    cwd,
+    mode,
+    frozen,
+    dryRun,
+    fallbackLock,
+    extraActiveSkills = [],
+    prunedSkills = [],
+    prunedPaths = [],
+    plannedPaths = [],
+  } = params;
+
+  if (mode === 'never' || (mode === 'auto' && frozen)) return;
+
+  try {
+    const currentLock = await readLocalLock(cwd).catch(() => fallbackLock);
+    const lockBySanitizedName = new Map<string, LocalSkillLockEntry>();
+    const activeSkillNames = new Set<string>();
+    const preservedSkillNames = new Set<string>();
+
+    for (const [key, entry] of Object.entries(currentLock.skills)) {
+      const sanitized = sanitizeName(key);
+      lockBySanitizedName.set(sanitized, entry);
+      if (installedBySync(entry)) {
+        activeSkillNames.add(sanitized);
+      } else {
+        preservedSkillNames.add(sanitized);
+      }
+    }
+
+    const canonicalBase = getCanonicalSkillsDir(false, cwd);
+    for (const name of await readdir(canonicalBase).catch(() => [])) {
+      if (await linksIntoNodeModules(join(canonicalBase, name))) {
+        activeSkillNames.add(name);
+      }
+    }
+
+    for (const name of extraActiveSkills) {
+      activeSkillNames.add(sanitizeName(name));
+    }
+
+    const prunedSkillNames = new Set(prunedSkills.map((name) => sanitizeName(name)));
+    if (dryRun) {
+      for (const name of prunedSkillNames) {
+        activeSkillNames.delete(name);
+      }
+    }
+
+    const allAgents = Object.keys(agents) as AgentType[];
+    const syncedPathsByRel = new Map<string, boolean>();
+    const recordPath = (relPath: string, isDir: boolean) => {
+      if (!relPath || relPath.startsWith('..')) return;
+      const existing = syncedPathsByRel.get(relPath);
+      syncedPathsByRel.set(relPath, existing === undefined ? isDir : existing && isDir);
+    };
+
+    for (const name of activeSkillNames) {
+      const canonicalDir = getCanonicalPath(name, { cwd });
+      const lockEntry = lockBySanitizedName.get(name);
+      const destinations = new Set([
+        canonicalDir,
+        ...allAgents.map((agent) => getInstallPath(name, agent, { cwd })),
+      ]);
+      for (const dest of destinations) {
+        const stats = await lstat(dest).catch(() => null);
+        if (!stats) continue;
+        if (await hasSymlinkParentDir(dest, cwd)) continue;
+        if (await foreignDestination(dest, canonicalDir, lockEntry, cwd)) continue;
+        recordPath(relative(cwd, dest).split(sep).join('/'), stats.isDirectory());
+      }
+    }
+
+    for (const planned of plannedPaths) {
+      recordPath(planned.relPath, planned.isDir);
+    }
+
+    const result = await updateSyncGitignore({
+      cwd,
+      mode,
+      frozen,
+      dryRun,
+      syncedPaths: [...syncedPathsByRel.entries()].map(([relPath, isDir]) => ({ relPath, isDir })),
+      activeSkillNames,
+      preservedSkillNames,
+      prunedPaths: new Set(prunedPaths),
+      knownSkillsDirs: getKnownSkillsDirs(cwd),
+    });
+
+    if (result.status === 'malformed') {
+      p.log.warn(
+        `Skipped updating ${pc.cyan('.gitignore')}: found ${GITIGNORE_START_MARKER} without matching ${GITIGNORE_END_MARKER}`
+      );
+      return;
+    }
+
+    if (result.status === 'created' || result.status === 'updated') {
+      const parts: string[] = [];
+      if (result.added.length > 0) parts.push(`+${result.added.length}`);
+      if (result.removed.length > 0) parts.push(`-${result.removed.length}`);
+      const summary = parts.length > 0 ? ` ${pc.dim(`(${parts.join(', ')})`)}` : '';
+      const verb = dryRun
+        ? result.status === 'created'
+          ? 'Would create'
+          : 'Would update'
+        : result.status === 'created'
+          ? 'Created'
+          : 'Updated';
+      p.log.info(`${verb} ${pc.cyan('.gitignore')}${summary}`);
+    }
+  } catch (error) {
+    p.log.warn(
+      `Could not update .gitignore: ${error instanceof Error ? error.message : String(error)}`
+    );
+  }
+}
+
+function resolveSyncGitignoreMode(
+  cliMode: GitignoreMode | undefined,
+  configMode: SkillsConfig['gitignore']
+): GitignoreMode {
+  if (cliMode !== undefined) return cliMode;
+  if (configMode === false) return 'never';
+  if (configMode === 'always') return 'always';
+  return 'auto';
+}
+
 export async function runSync(args: string[], options: SyncOptions = {}): Promise<void> {
   const cwd = process.cwd();
 
@@ -759,6 +1024,7 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
 
   let localLock = await readLocalLock(cwd);
   const frozen = options.frozenLockfile ?? isCI();
+  const gitignoreMode = resolveSyncGitignoreMode(options.gitignore, options.config?.gitignore);
   let staleSkills: StaleSkill[] = [];
   if (options.cleanup !== false) {
     const keep = new Set(discoveredSkills.map((skill) => sanitizeName(skill.name)));
@@ -804,6 +1070,13 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
   const hasInstallCandidates =
     discoveredSkills.length > 0 || remoteRequests.length > 0 || cachedRemoteSkills.length > 0;
   if (!hasInstallCandidates && staleSkills.length === 0) {
+    await reconcileSyncGitignore({
+      cwd,
+      mode: gitignoreMode,
+      frozen,
+      dryRun: options.dryRun ?? false,
+      fallbackLock: localLock,
+    });
     p.outro(pc.dim('Nothing to sync.'));
     return;
   }
@@ -820,14 +1093,23 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
   let targetAgents: AgentType[];
   const validAgents = Object.keys(agents);
   const universalAgents = getUniversalAgents();
+  const agentsConfig = options.config?.agents;
+  const filterAllowed = <T extends string>(list: T[]): T[] =>
+    agentsConfig ? list.filter((agent) => isAgentAllowed(agent, agentsConfig)) : list;
+
+  const effectiveRequestedAgents =
+    options.agent ??
+    (agentsConfig?.default && agentsConfig.default.length > 0
+      ? [...agentsConfig.default]
+      : undefined);
 
   if (!hasInstallCandidates) {
     targetAgents = [];
-  } else if (options.agent?.includes('*')) {
-    targetAgents = validAgents as AgentType[];
+  } else if (effectiveRequestedAgents?.includes('*')) {
+    targetAgents = filterAllowed(validAgents as AgentType[]);
     p.log.info(`Installing to all ${targetAgents.length} agents`);
-  } else if (options.agent && options.agent.length > 0) {
-    const invalidAgents = options.agent.filter((a) => !validAgents.includes(a));
+  } else if (effectiveRequestedAgents && effectiveRequestedAgents.length > 0) {
+    const invalidAgents = effectiveRequestedAgents.filter((a) => !validAgents.includes(a));
     if (invalidAgents.length > 0) {
       p.log.error(
         formatError(
@@ -836,27 +1118,34 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
       );
       process.exit(1);
     }
-    targetAgents = options.agent as AgentType[];
+    if (agentsConfig) {
+      const disallowed = effectiveRequestedAgents.filter((a) => !isAgentAllowed(a, agentsConfig));
+      if (disallowed.length > 0) {
+        p.log.error(formatError(diagnostics.SKILLS_AGENT_NOT_ALLOWED({ agents: disallowed })));
+        process.exit(1);
+      }
+    }
+    targetAgents = effectiveRequestedAgents as AgentType[];
   } else {
     spinner.start('Loading agents…');
-    const installedAgents = await detectInstalledAgents();
+    const installedAgents = filterAllowed(await detectInstalledAgents());
     const totalAgents = Object.keys(agents).length;
     spinner.stop(`${totalAgents} agents`);
 
     if (installedAgents.length === 0 && options.yes) {
-      targetAgents = universalAgents;
+      targetAgents = filterAllowed(universalAgents);
       p.log.info('Installing to universal agents');
     } else if (installedAgents.length === 1 || options.yes) {
       // Ensure universal agents are included
       targetAgents = [...installedAgents];
-      for (const ua of universalAgents) {
+      for (const ua of filterAllowed(universalAgents)) {
         if (!targetAgents.includes(ua)) {
           targetAgents.push(ua);
         }
       }
     } else {
       // No detected agents: offer all; several: offer the detected ones
-      const choices = getNonUniversalAgents().filter(
+      const choices = filterAllowed(getNonUniversalAgents()).filter(
         (a) => installedAgents.length === 0 || installedAgents.includes(a)
       );
       const selected = await promptForAgentChoice(
@@ -867,7 +1156,7 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
         p.cancel('Sync cancelled');
         process.exit(0);
       }
-      targetAgents = selected;
+      targetAgents = filterAllowed(selected);
     }
   }
 
@@ -909,13 +1198,21 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
   const hasInstalls =
     toInstall.length > 0 || remoteRequests.length > 0 || cachedToInstall.length > 0;
   if (!hasInstalls && staleSkills.length === 0) {
+    await reconcileSyncGitignore({
+      cwd,
+      mode: gitignoreMode,
+      frozen,
+      dryRun: options.dryRun ?? false,
+      fallbackLock: localLock,
+    });
     console.log();
     p.outro(pc.yellow('Nothing to sync.'));
     return;
   }
 
   // 4. Build summary
-  const mode: InstallMode = options.copy ? 'copy' : 'link';
+  const useCopy = options.copy ? true : options.symlink ? false : options.config?.mode === 'copy';
+  const mode: InstallMode = useCopy ? 'copy' : 'link';
   const summaryLines = staleSkills.map(
     ({ name }) =>
       `${options.dryRun ? 'Would remove' : 'Remove'} ${pc.cyan(name)} ${pc.dim('(no longer provided by a dependency)')}`
@@ -943,6 +1240,25 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
   p.note(summaryLines.join('\n'), 'Sync Summary');
 
   if (options.dryRun) {
+    const planned = await computePlannedGitignorePaths(
+      toInstall,
+      cachedToInstall,
+      targetAgents,
+      mode,
+      cwd
+    );
+    const prunablePaths = await findPrunablePaths(cwd, staleSkills, localLock);
+    await reconcileSyncGitignore({
+      cwd,
+      mode: gitignoreMode,
+      frozen,
+      dryRun: true,
+      fallbackLock: localLock,
+      extraActiveSkills: planned.skillNames,
+      prunedSkills: staleSkills.map(({ name }) => name),
+      prunedPaths: prunablePaths,
+      plannedPaths: planned.paths,
+    });
     p.outro(pc.dim('Dry run — nothing changed.'));
     return;
   }
@@ -958,6 +1274,13 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
 
   const skippedStale = await pruneStaleSkills(cwd, staleSkills, localLock);
   if (!hasInstalls) {
+    await reconcileSyncGitignore({
+      cwd,
+      mode: gitignoreMode,
+      frozen,
+      dryRun: false,
+      fallbackLock: localLock,
+    });
     p.outro(pc.green('Done!'));
     return;
   }
@@ -1002,48 +1325,136 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
     error?: string;
   }> = [];
 
-  for (const { skill, source, agents: missing } of activeCachedToInstall) {
-    for (const agent of missing) {
-      const result = await installSkillForAgent(skill, agent, {
-        cwd,
-        mode: 'symlink',
-        createMissingAgentRoot: true,
-      });
-      results.push({
-        skill: skill.name,
-        packageName: source,
-        agent: agents[agent].displayName,
-        success: result.success,
-        path: result.path,
-        canonicalPath: result.canonicalPath,
-        error: result.error,
-      });
-    }
-  }
+  await Promise.all(
+    activeCachedToInstall.map(async ({ skill, source, agents: missing }) => {
+      const byBase = new Map<string, AgentType[]>();
+      for (const agent of missing) {
+        const base = getAgentBaseDir(agent, false, cwd);
+        const bucket = byBase.get(base);
+        if (bucket) bucket.push(agent);
+        else byBase.set(base, [agent]);
+      }
+      await Promise.all(
+        [...byBase.values()].map(async (bucket) => {
+          for (const agent of bucket) {
+            const result = await installSkillForAgent(skill, agent, {
+              cwd,
+              mode: 'symlink',
+              createMissingAgentRoot: true,
+            });
+            results.push({
+              skill: skill.name,
+              packageName: source,
+              agent: agents[agent].displayName,
+              success: result.success,
+              path: result.path,
+              canonicalPath: result.canonicalPath,
+              error: result.error,
+            });
+          }
+        })
+      );
+    })
+  );
 
-  for (const skill of activeToInstall) {
-    for (const agent of targetAgents) {
-      // Eve rewrites SKILL.md frontmatter on install, which a link cannot do
-      const agentMode = agent === 'eve' ? 'copy' : mode;
-      const result = await installSkillForAgent(skill, agent, {
-        global: false,
-        cwd,
-        mode: agentMode,
-        // A copy has no shared .agents/skills copy to fall back on, so sync
-        // keeps creating the agent's directory for it.
-        createMissingAgentRoot: agentMode === 'copy',
-      });
-      results.push({
-        skill: skill.name,
-        packageName: skill.packageName,
-        agent: agents[agent].displayName,
-        success: result.success,
-        path: result.path,
-        canonicalPath: result.canonicalPath,
-        error: result.error,
-      });
-    }
-  }
+  await Promise.all(
+    activeToInstall.map(async (skill) => {
+      const nonEve = targetAgents.filter((agent) => agent !== 'eve');
+      const hasEve = targetAgents.includes('eve');
+
+      const record = (
+        agent: AgentType,
+        result: Awaited<ReturnType<typeof installSkillForAgent>>
+      ) => {
+        results.push({
+          skill: skill.name,
+          packageName: skill.packageName,
+          agent: agents[agent].displayName,
+          success: result.success,
+          path: result.path,
+          canonicalPath: result.canonicalPath,
+          error: result.error,
+        });
+      };
+
+      const tasks: Promise<void>[] = [];
+
+      if (hasEve) {
+        // Eve rewrites SKILL.md frontmatter on install, which a link cannot do
+        tasks.push(
+          installSkillForAgent(skill, 'eve', {
+            global: false,
+            cwd,
+            mode: 'copy',
+            createMissingAgentRoot: true,
+          }).then((result) => record('eve', result))
+        );
+      }
+
+      if (nonEve.length > 0) {
+        const runBucketed = async (agentList: AgentType[], canonicalAlreadyPrepared: boolean) => {
+          const byBase = new Map<string, AgentType[]>();
+          for (const agent of agentList) {
+            const base = getAgentBaseDir(agent, false, cwd);
+            const bucket = byBase.get(base);
+            if (bucket) bucket.push(agent);
+            else byBase.set(base, [agent]);
+          }
+          await Promise.all(
+            [...byBase.values()].map(async (bucket) => {
+              for (const agent of bucket) {
+                const result = await installSkillForAgent(skill, agent, {
+                  global: false,
+                  cwd,
+                  mode,
+                  // A copy has no shared .agents/skills copy to fall back on, so sync
+                  // keeps creating the agent's directory for it.
+                  createMissingAgentRoot: mode === 'copy',
+                  canonicalAlreadyPrepared,
+                });
+                record(agent, result);
+              }
+            })
+          );
+        };
+
+        if (mode === 'copy') {
+          tasks.push(runBucketed(nonEve, false));
+        } else {
+          tasks.push(
+            (async () => {
+              let prepared = false;
+              let remainingStart = nonEve.length;
+              for (let i = 0; i < nonEve.length; i++) {
+                const agent = nonEve[i]!;
+                const result = await installSkillForAgent(skill, agent, {
+                  global: false,
+                  cwd,
+                  mode,
+                  createMissingAgentRoot: false,
+                });
+                record(agent, result);
+                if (
+                  result.success &&
+                  result.canonicalPath &&
+                  !(result.skipped && !result.skipReason)
+                ) {
+                  prepared = true;
+                  remainingStart = i + 1;
+                  break;
+                }
+              }
+              if (prepared && remainingStart < nonEve.length) {
+                await runBucketed(nonEve.slice(remainingStart), true);
+              }
+            })()
+          );
+        }
+      }
+
+      await Promise.all(tasks);
+    })
+  );
 
   spinner.stop('Sync complete');
 
@@ -1052,27 +1463,40 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
   const failed = results.filter((r) => !r.success);
   const successfulSkillNames = new Set(successful.map((r) => r.skill));
 
-  for (const skill of activeToInstall) {
-    if (!frozen && successfulSkillNames.has(skill.name)) {
+  if (!frozen) {
+    const skillsToLock = activeToInstall.filter((skill) => successfulSkillNames.has(skill.name));
+    if (skillsToLock.length > 0) {
       try {
-        const computedHash = await computeSkillFolderHash(skill.path);
-        const eveCopy = successful.find(
-          (r) => r.skill === skill.name && r.agent === agents.eve.displayName
-        );
-        const eveHash = eveCopy && (await computeSkillFolderHash(eveCopy.path));
-        await addSkillToLocalLock(
-          skill.name,
-          {
-            source: skill.packageName,
-            sourceType: 'node_modules',
-            skillPath: skill.skillPath,
-            ...(skill.packageVersion && { version: skill.packageVersion }),
-            ...(skill.via && { via: skill.via }),
-            computedHash,
-            ...(eveHash && eveHash !== computedHash && { eveHash }),
-          },
-          cwd
-        );
+        const lockEntries = (
+          await Promise.all(
+            skillsToLock.map(async (skill) => {
+              try {
+                const eveCopy = successful.find(
+                  (r) => r.skill === skill.name && r.agent === agents.eve.displayName
+                );
+                const [computedHash, eveHash] = await Promise.all([
+                  computeSkillFolderHash(skill.path),
+                  eveCopy ? computeSkillFolderHash(eveCopy.path) : Promise.resolve(undefined),
+                ]);
+                return {
+                  name: skill.name,
+                  entry: {
+                    source: skill.packageName,
+                    sourceType: 'node_modules',
+                    skillPath: skill.skillPath,
+                    ...(skill.packageVersion && { version: skill.packageVersion }),
+                    ...(skill.via && { via: skill.via }),
+                    computedHash,
+                    ...(eveHash && eveHash !== computedHash && { eveHash }),
+                  },
+                };
+              } catch {
+                return null;
+              }
+            })
+          )
+        ).filter((item): item is NonNullable<typeof item> => item !== null);
+        await addSkillsToLocalLock(lockEntries, cwd);
       } catch {
         // Don't fail sync if lock file update fails
       }
@@ -1097,6 +1521,7 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
     }))
   );
   const fetched = await fetchSources(fetches.map(({ toFetch }) => toFetch));
+  const remoteInstalledNames: string[] = [];
   for (const [index, { request, toFetch }] of fetches.entries()) {
     const label = getProjectLockSource(request.parsed);
     const result = await installFromSource(fetched[index]!, {
@@ -1131,6 +1556,7 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
       continue;
     }
     if (result.installed.length > 0) {
+      remoteInstalledNames.push(...result.installed);
       p.log.success(
         `Installed ${result.installed.map((name) => pc.cyan(name)).join(', ')} from ${label}`
       );
@@ -1139,7 +1565,17 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
     if (result.failed.length > 0) process.exitCode = 1;
   }
 
-  // 8. Display results
+  // 8. Reconcile .gitignore for vendored skills
+  await reconcileSyncGitignore({
+    cwd,
+    mode: gitignoreMode,
+    frozen,
+    dryRun: false,
+    fallbackLock: localLock,
+    extraActiveSkills: [...successfulSkillNames, ...remoteInstalledNames],
+  });
+
+  // 9. Display results
   console.log();
 
   if (successful.length > 0) {
@@ -1191,30 +1627,105 @@ export async function runSync(args: string[], options: SyncOptions = {}): Promis
   );
 }
 
+const GITIGNORE_MODES: Record<string, GitignoreMode> = {
+  auto: 'auto',
+  always: 'always',
+  true: 'always',
+  on: 'always',
+  never: 'never',
+  false: 'never',
+  off: 'never',
+};
+
 export function parseSyncOptions(args: string[]): { options: SyncOptions } {
-  const { values, errors } = parseCliArgs(args, {
+  // Allow bare `--gitignore` (without a value) as shorthand for `--gitignore=always`,
+  // and track the order of `--gitignore` / `--no-gitignore` so the last flag wins.
+  const normalizedArgs: string[] = [];
+  let lastGitignoreFlag: 'gitignore' | 'no-gitignore' | undefined;
+  let afterTerminator = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (afterTerminator) {
+      normalizedArgs.push(arg);
+      continue;
+    }
+    if (arg === '--') {
+      afterTerminator = true;
+      normalizedArgs.push(arg);
+      continue;
+    }
+    if (arg === '--gitignore') {
+      lastGitignoreFlag = 'gitignore';
+      const next = args[i + 1];
+      if (!next || next.startsWith('-')) {
+        normalizedArgs.push('--gitignore=always');
+      } else {
+        normalizedArgs.push(arg);
+      }
+      continue;
+    }
+    if (arg.startsWith('--gitignore=')) {
+      lastGitignoreFlag = 'gitignore';
+      normalizedArgs.push(arg);
+      continue;
+    }
+    if (arg === '--no-gitignore' || arg.startsWith('--no-gitignore=')) {
+      lastGitignoreFlag = 'no-gitignore';
+      normalizedArgs.push(arg);
+      continue;
+    }
+    normalizedArgs.push(arg);
+  }
+
+  const { values } = verifyCliArgs(normalizedArgs, {
     yes: { type: 'boolean', short: 'y' },
     copy: { type: 'boolean' },
+    symlink: { type: 'boolean' },
     'dry-run': { type: 'boolean' },
     'no-cleanup': { type: 'boolean' },
     'no-remote': { type: 'boolean' },
     'frozen-lockfile': { type: 'boolean' },
     'no-frozen-lockfile': { type: 'boolean' },
+    gitignore: { type: 'string', value: "'auto', 'always', or 'never'" },
+    'no-gitignore': { type: 'boolean' },
+    'no-telemetry': { type: 'boolean' },
+    'no-config': { type: 'boolean' },
     recursive: { type: 'boolean', short: 'r' },
     agent: { type: 'list', short: 'a', value: 'an agent name' },
     include: { type: 'list', value: 'a pattern' },
     exclude: { type: 'list', value: 'a pattern' },
   });
-  throwFirstError(errors);
+
+  let parsedGitignore: GitignoreMode | undefined;
+  if (values.gitignore) {
+    for (const raw of values.gitignore) {
+      const mode = Object.hasOwn(GITIGNORE_MODES, raw) ? GITIGNORE_MODES[raw] : undefined;
+      if (!mode) {
+        throw diagnostics.SKILLS_INVALID_OPTION_VALUE({
+          option: '--gitignore',
+          expected: "'auto', 'always', or 'never'",
+        });
+      }
+      parsedGitignore = mode;
+    }
+  }
 
   const options: SyncOptions = {};
   if (values.yes) options.yes = true;
   if (values.copy) options.copy = true;
+  if (values.symlink) options.symlink = true;
   if (values['dry-run']) options.dryRun = true;
   if (values['no-cleanup']) options.cleanup = false;
   if (values['no-remote']) options.remote = false;
   if (values['frozen-lockfile']) options.frozenLockfile = true;
   if (values['no-frozen-lockfile']) options.frozenLockfile = false;
+  if (lastGitignoreFlag === 'no-gitignore') {
+    options.gitignore = 'never';
+  } else if (parsedGitignore) {
+    options.gitignore = parsedGitignore;
+  }
+  if (values['no-telemetry']) options.noTelemetry = true;
+  if (values['no-config']) options.noConfig = true;
   if (values.recursive) options.recursive = true;
   if (values.agent) options.agent = values.agent;
   if (values.include) options.include = values.include;
