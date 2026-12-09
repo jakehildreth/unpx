@@ -104,10 +104,12 @@ export interface RepoTree {
  * instead of burning round trips on requests guaranteed to 403.
  */
 let _rateLimitedThisSession = false;
+let _ghCliUnavailable = false;
 
 /** For tests only. */
 export function resetRepoTreeAuthState(): void {
   _rateLimitedThisSession = false;
+  _ghCliUnavailable = false;
 }
 
 interface ApiFetchResult<T> {
@@ -178,6 +180,7 @@ async function fetchGitHubApiWithGitHubCli<T>(
   parsers: ApiParser<T>[],
   host: string
 ): Promise<T | null> {
+  if (_ghCliUnavailable) return null;
   for (const [index, endpoint] of endpoints.entries()) {
     try {
       const stdout = await new Promise<string>((resolve, reject) => {
@@ -199,7 +202,11 @@ async function fetchGitHubApiWithGitHubCli<T>(
       });
       const value = parsers[index]!(JSON.parse(stdout));
       if (value) return value;
-    } catch {
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        _ghCliUnavailable = true;
+        return null;
+      }
       // Try the next candidate endpoint, then let the caller fall back to clone.
     }
   }
@@ -271,6 +278,45 @@ async function fetchFirstGitHubApi<T>(
   if (rateLimited) _rateLimitedThisSession = true;
 
   return fetchGitHubApiWithAvailableAuth(endpoints, parsers, host, getToken);
+}
+
+/** What `GET repos/<owner>/<repo>` says about a GitHub repository. */
+export interface GitHubRepoInfo {
+  private: boolean;
+  /** Canonical `owner/repo`, which differs from the request after a rename. */
+  fullName: string | null;
+}
+
+/**
+ * Fetch a GitHub.com repository's visibility and canonical name.
+ * Returns null when GitHub does not answer with the repository.
+ * Uses the same lazy authentication as fetchRepoTree, so a rate-limited IP
+ * falls back to an explicit token or `gh api` instead of returning null.
+ */
+export async function fetchRepoInfo(
+  ownerRepo: string,
+  getToken?: () => string | null
+): Promise<GitHubRepoInfo | null> {
+  if (!GITHUB_FULL_NAME.test(ownerRepo)) return null;
+  return fetchFirstGitHubApi(
+    [`repos/${ownerRepo}`],
+    [
+      (data: unknown): GitHubRepoInfo | null => {
+        if (!data || typeof data !== 'object') return null;
+        const { private: isPrivate, full_name: fullName } = data as {
+          private?: unknown;
+          full_name?: unknown;
+        };
+        return {
+          private: isPrivate === true,
+          fullName:
+            typeof fullName === 'string' && GITHUB_FULL_NAME.test(fullName) ? fullName : null,
+        };
+      },
+    ],
+    'github.com',
+    getToken
+  );
 }
 
 /**
@@ -683,7 +729,10 @@ export async function tryBlobInstall(
     // If no match by folder name, we'll try matching by frontmatter name below
   }
 
-  // 4. Fetch SKILL.md content from raw.githubusercontent.com in parallel
+  // 4. Fetch SKILL.md content anonymously from raw.githubusercontent.com in parallel.
+  // Do not contact skills.sh before this succeeds: an authenticated tree fetch can
+  // resolve a private repo, and the anonymous raw fetch prevents leaking private
+  // repo/skill identifiers to skills.sh.
   const mdFetches = await Promise.all(
     skillMdPaths.map(async (mdPath) => {
       const content = await fetchRawContent(ownerRepo, tree.branch, mdPath);
@@ -739,14 +788,17 @@ export async function tryBlobInstall(
     if (filteredSkills.length === 0) return null;
   }
 
-  // 5. Fetch full snapshots from skills.sh download API in parallel
+  // 5. Fetch full snapshots from skills.sh download API in parallel,
+  // overlapped with resolving the tree's commit SHA.
   const source = ownerRepo.toLowerCase();
-  const downloads = await Promise.all(
-    filteredSkills.map(async (skill) => {
-      const download = await fetchSkillDownload(source, skill.slug);
-      return { skill, download };
-    })
+  const downloadPromises = filteredSkills.map(async (skill) => {
+    const download = await fetchSkillDownload(source, skill.slug);
+    return { skill, download };
+  });
+  const commitPromise = fetchTreeCommit(ownerRepo, tree, options.getToken, 'github.com').catch(
+    () => null
   );
+  const downloads = await Promise.all(downloadPromises);
 
   // If ANY download failed, fall back to clone — we don't do partial blob installs
   const allSucceeded = downloads.every((d) => d.download !== null);
@@ -799,6 +851,6 @@ export async function tryBlobInstall(
   );
   if (!allCurrent) return null;
 
-  const commit = await fetchTreeCommit(ownerRepo, tree, options.getToken, 'github.com');
+  const commit = await commitPromise;
   return { skills: blobSkills, tree, ...(commit && { commit }) };
 }

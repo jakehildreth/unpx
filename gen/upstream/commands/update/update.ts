@@ -16,6 +16,7 @@ import {
   readLocalLock,
   getLockedSkillState,
   addSkillToLocalLock,
+  addSkillsToLocalLock,
   pinLocalSkillCommits,
   readLocalLockForPinning,
   type LocalSkillLockEntry,
@@ -30,7 +31,13 @@ import {
   shouldUseFullDepthForUpdate,
   lockedSubpathForUpdate,
 } from './source.ts';
-import { cloneRepo, cleanupTempDir, getGitTreeHash, getHeadCommit } from '../../sources/git.ts';
+import {
+  cloneRepo,
+  cleanupTempDir,
+  getGitTreeHash,
+  getHeadCommit,
+  getRemoteHeadCommit,
+} from '../../sources/git.ts';
 import {
   discoverSkills,
   filterSkills,
@@ -44,7 +51,7 @@ import {
   getSkillFolderHashFromTree,
   type RepoTree,
 } from '../../sources/blob.ts';
-import { mapConcurrent } from '../../utils/concurrency.ts';
+import { httpConcurrency, mapConcurrent } from '../../utils/concurrency.ts';
 import { parseSource } from '../../sources/parser.ts';
 import {
   buildInstallTargets,
@@ -78,7 +85,7 @@ import {
   type SkillLocationResolution,
 } from './relocation.ts';
 import { getCanonicalPath, getInstallPath, listInstalledSkills } from '../../agents/installer.ts';
-import { parseCliArgs, throwFirstError } from '../args.ts';
+import { verifyCliArgs } from '../args.ts';
 import {
   wellKnownProvider,
   computeWellKnownSkillDigest,
@@ -95,6 +102,7 @@ import {
   isUniversalAgent,
 } from '../../agents/definitions.ts';
 import type { AgentType, ParsedSource, Skill } from '../../types.ts';
+import type { SkillsConfig } from '../../api/types.ts';
 import { BOLD, CLEAR_LINE, DIM, RESET, TEXT } from '../../ui/color.ts';
 import { pruneSkipReason, type PruneLockEntry } from './prune.ts';
 
@@ -255,6 +263,14 @@ export interface UpdateCheckOptions {
   discover?: boolean;
   /** Skip skills.sh security audit checks. */
   bypassAudit?: boolean;
+  /** Force skills.sh security audit checks (overrides `audit: false` in config). */
+  audit?: boolean;
+  /** Disable telemetry for this invocation (`--no-telemetry`). */
+  noTelemetry?: boolean;
+  /** Ignore local and global config files (`--no-config`). */
+  noConfig?: boolean;
+  /** Resolved CLI config from YAML files and curated env vars. */
+  config?: SkillsConfig;
   /** Only look at entries from this lock source. */
   source?: string;
   /** Optional skill name(s) to filter on (positional args) */
@@ -273,20 +289,18 @@ function parseUpdateSource(installUrl: string, sourceType: string) {
 }
 
 export function parseUpdateOptions(args: string[]): UpdateCheckOptions {
-  const { values, positionals, unknown, errors } = parseCliArgs(args, {
+  const { values, positionals } = verifyCliArgs(args, {
     global: { type: 'boolean', short: 'g' },
     project: { type: 'boolean', short: 'p' },
     yes: { type: 'boolean', short: 'y' },
     prune: { type: 'boolean' },
     discover: { type: 'boolean' },
     'bypass-audit': { type: 'boolean' },
-    source: { type: 'string', value: 'a skill source' },
+    audit: { type: 'boolean' },
+    'no-telemetry': { type: 'boolean' },
+    'no-config': { type: 'boolean' },
+    source: { type: 'string', value: 'a skill source', single: true },
   });
-  for (const option of unknown) errors.push(diagnostics.SKILLS_UNKNOWN_OPTION({ option }));
-  throwFirstError(errors);
-  if (values.source && values.source.length > 1) {
-    throw diagnostics.SKILLS_DUPLICATE_OPTION({ option: '--source' });
-  }
   const options: UpdateCheckOptions = {};
   if (values.global) options.global = true;
   if (values.project) options.project = true;
@@ -294,7 +308,10 @@ export function parseUpdateOptions(args: string[]): UpdateCheckOptions {
   if (values.prune) options.prune = true;
   if (values.discover) options.discover = true;
   if (values['bypass-audit']) options.bypassAudit = true;
-  if (values.source?.[0]) options.source = values.source[0];
+  if (values.audit) options.audit = true;
+  if (values['no-telemetry']) options.noTelemetry = true;
+  if (values['no-config']) options.noConfig = true;
+  if (values.source) options.source = values.source;
   if (positionals.length > 0) options.skills = positionals;
   return options;
 }
@@ -351,6 +368,9 @@ export async function resolveUpdateScope(options: UpdateCheckOptions): Promise<U
   }
   if (options.project) {
     return 'project';
+  }
+  if (options.config?.scope) {
+    return options.config.scope;
   }
 
   if (options.yes || !process.stdin.isTTY) {
@@ -1428,14 +1448,21 @@ export async function updateGlobalSkills(
   const onDisk = await installedSkillNames(true);
   const groups = [...bySource.values()];
   printFetching(groups.length);
-  const checkouts = await mapConcurrent(groups, (itemsForSource) => {
-    const firstEntry = itemsForSource[0]!.entry;
-    return fetchGlobalSource(
-      firstEntry,
-      lockedNamesFor(firstEntry).map((name) => lock.skills[name]?.skillPath),
-      options.discover
-    );
-  });
+  const allGitHubApiChecks =
+    !options.discover &&
+    groups.every((itemsForSource) => itemsForSource[0]!.entry.sourceType === 'github');
+  const checkouts = await mapConcurrent(
+    groups,
+    (itemsForSource) => {
+      const firstEntry = itemsForSource[0]!.entry;
+      return fetchGlobalSource(
+        firstEntry,
+        lockedNamesFor(firstEntry).map((name) => lock.skills[name]?.skillPath),
+        options.discover
+      );
+    },
+    allGitHubApiChecks ? httpConcurrency() : undefined
+  );
 
   for (const [index, itemsForSource] of groups.entries()) {
     const firstEntry = itemsForSource[0]!.entry;
@@ -1507,18 +1534,25 @@ export async function updateGlobalSkills(
 
       const deletedSkillSet = new Set(resolution.deletedSkills);
 
-      for (const { name: skillName, entry } of itemsForSource) {
-        if (deletedSkillSet.has(skillName)) continue;
+      const candidateItems = itemsForSource.filter(({ name }) => !deletedSkillSet.has(name));
+      const hashedItems = await Promise.all(
+        candidateItems.map(async ({ name: skillName, entry }) => {
+          const skillPath = resolution.resolvedPaths.get(skillName);
+          if (!skillPath) return null;
 
-        const skillPath = resolution.resolvedPaths.get(skillName);
-        if (!skillPath) continue;
+          const usesGitTreeHash =
+            isGitHubSource &&
+            (!entry.skillFolderHash || /^[0-9a-f]{40}$/i.test(entry.skillFolderHash));
+          const latestHash = usesGitTreeHash
+            ? await getGitTreeHash(tempDir, skillPath)
+            : await computeSkillFolderHash(join(tempDir, dirname(skillPath)));
+          return { skillName, entry, skillPath, latestHash };
+        })
+      );
 
-        const usesGitTreeHash =
-          isGitHubSource &&
-          (!entry.skillFolderHash || /^[0-9a-f]{40}$/i.test(entry.skillFolderHash));
-        const latestHash = usesGitTreeHash
-          ? await getGitTreeHash(tempDir, skillPath)
-          : await computeSkillFolderHash(join(tempDir, dirname(skillPath)));
+      for (const item of hashedItems) {
+        if (!item) continue;
+        const { skillName, entry, skillPath, latestHash } = item;
         const relocated = skillPath !== entry.skillPath;
         if (
           relocated ||
@@ -1686,8 +1720,8 @@ async function readLockedSkills(
   lockSkills: Record<string, { skillPath?: string }>,
   names: string[]
 ): Promise<Skill[] | null> {
-  const skills: Skill[] = [];
   const realRoot = realpathSync(tempDir);
+  const validatedPaths: string[] = [];
   for (const name of names) {
     const skillPath = lockSkills[name]?.skillPath;
     if (!skillPath || !isSubpathSafe(tempDir, skillPath)) return null;
@@ -1696,12 +1730,12 @@ async function readLockedSkills(
     // The lexical check above does not see symlinks; a linked skill directory
     // or SKILL.md could point at host files outside the clone.
     if (!isSkillWithin(realRoot, dirname(skillMdPath))) return null;
-    // An unparseable locked skill may have moved; let full discovery decide.
-    const skill = await parseSkillMd(skillMdPath);
-    if (!skill) return null;
-    skills.push(skill);
+    validatedPaths.push(skillMdPath);
   }
-  return skills;
+  // An unparseable locked skill may have moved; let full discovery decide.
+  const parsed = await Promise.all(validatedPaths.map((p) => parseSkillMd(p)));
+  if (parsed.some((skill) => !skill)) return null;
+  return parsed as Skill[];
 }
 
 /**
@@ -1906,24 +1940,78 @@ export async function updateProjectSkills(
   let upToDateCount = downloads.upToDateCount;
   let printedSourceNotice = false;
 
-  const groups = [...bySource.values()].map((skillsForSource) => ({
-    skillsForSource,
-    cloneSource: buildLocalCloneSource(skillsForSource[0]!.entry),
-  }));
-  printFetching(groups.filter((group) => group.cloneSource !== null).length);
-  // Clone dir per group; null when the source is unresolvable or the clone failed.
-  const clones = await mapConcurrent(groups, ({ skillsForSource, cloneSource }) =>
-    cloneSource === null
-      ? Promise.resolve(null)
-      : cloneRepo(cloneSource, skillsForSource[0]!.entry.ref).catch(() => null)
-  );
-
-  for (const [index, { skillsForSource, cloneSource }] of groups.entries()) {
+  const groups = [...bySource.values()].map((skillsForSource) => {
     const firstEntry = skillsForSource[0]!.entry;
-    const source = firstEntry.sourceUrl || firstEntry.source;
     const allLockedForSource = Object.entries(localLock.skills)
       .filter(([_, entry]) => projectSourceKey(entry) === projectSourceKey(firstEntry))
       .map(([name, _]) => name);
+    return {
+      skillsForSource,
+      allLockedForSource,
+      cloneSource: buildLocalCloneSource(firstEntry),
+    };
+  });
+
+  // Fast path: when not discovering new skills, check remote HEAD via `git ls-remote`
+  // for groups whose locked skills all share a pinned 40-char commit and exist on disk.
+  // If the remote tip still matches that commit, skip cloning the repository completely.
+  const COMMIT_SHA_RE = /^[0-9a-f]{40}$/i;
+  const unchangedGroups = new Set<number>();
+  if (!options.discover) {
+    await mapConcurrent(
+      groups.map((group, index) => ({ group, index })),
+      async ({ group, index }) => {
+        const { skillsForSource, allLockedForSource, cloneSource } = group;
+        if (cloneSource === null) return;
+        const pinnedCommit = skillsForSource[0]!.entry.commit;
+        if (!pinnedCommit || !COMMIT_SHA_RE.test(pinnedCommit)) return;
+        const normalizedPin = pinnedCommit.toLowerCase();
+        const allLockedMatchPin = allLockedForSource.every(
+          (name) => localLock.skills[name]?.commit?.toLowerCase() === normalizedPin
+        );
+        if (!allLockedMatchPin) return;
+        const allReadyOnDisk = skillsForSource.every(
+          (skill) => Boolean(skill.entry.computedHash) && onDisk.has(skill.name)
+        );
+        if (!allReadyOnDisk) return;
+
+        // Also verify installed copies still match their locked computedHash;
+        // if skills-lock.json has a stale/edited hash (or local files differ),
+        // clone and compare against upstream as usual.
+        const states = await Promise.all(
+          skillsForSource.map((skill) => getLockedSkillState(skill.name, skill.entry, cwd))
+        );
+        if (states.some((state) => state !== 'tracked')) return;
+
+        const remoteCommit = await getRemoteHeadCommit(cloneSource, skillsForSource[0]!.entry.ref);
+        if (remoteCommit && remoteCommit === normalizedPin) {
+          unchangedGroups.add(index);
+        }
+      },
+      httpConcurrency()
+    );
+  }
+
+  printFetching(
+    groups.filter((group, index) => group.cloneSource !== null && !unchangedGroups.has(index))
+      .length
+  );
+  // Clone dir per group; null when the source is unresolvable, unchanged, or the clone failed.
+  const clones = await mapConcurrent(
+    groups.map((group, index) => ({ ...group, index })),
+    ({ skillsForSource, cloneSource, index }) =>
+      cloneSource === null || unchangedGroups.has(index)
+        ? Promise.resolve(null)
+        : cloneRepo(cloneSource, skillsForSource[0]!.entry.ref).catch(() => null)
+  );
+
+  for (const [index, { skillsForSource, allLockedForSource, cloneSource }] of groups.entries()) {
+    if (unchangedGroups.has(index)) {
+      upToDateCount += skillsForSource.length;
+      continue;
+    }
+    const firstEntry = skillsForSource[0]!.entry;
+    const source = firstEntry.sourceUrl || firstEntry.source;
 
     const tempDir = clones[index]!;
 
@@ -2004,16 +2092,25 @@ export async function updateProjectSkills(
         locked: Skill;
         computedHash: string | null;
       }> = [];
-      for (const skill of skillsForSource) {
-        if (deleted.has(skill.name)) continue;
-        const skillPath = resolution.resolvedPaths.get(skill.name);
-        const current = skillPath && skillAt.get(skillPath);
-        if (!skillPath || !current) continue;
+      const hashedSkills = await Promise.all(
+        skillsForSource.map(async (skill) => {
+          if (deleted.has(skill.name)) return null;
+          const skillPath = resolution.resolvedPaths.get(skill.name);
+          const current = skillPath && skillAt.get(skillPath);
+          if (!skillPath || !current) return null;
 
-        // Hash the clone the same way `add` records computedHash, so an
-        // unchanged skill is not reinstalled.
-        const locked = asLocked(current, { name: skill.name, skillName: skill.entry.skillName });
-        const computedHash = await sourceSkillHash(locked).catch(() => null);
+          // Hash the clone the same way `add` records computedHash, so an
+          // unchanged skill is not reinstalled.
+          const locked = asLocked(current, { name: skill.name, skillName: skill.entry.skillName });
+          const computedHash = await sourceSkillHash(locked).catch(() => null);
+          return { skill, skillPath, locked, computedHash };
+        })
+      );
+
+      const pinsToWrite: Array<{ name: string; entry: LocalSkillLockEntry }> = [];
+      for (const item of hashedSkills) {
+        if (!item) continue;
+        const { skill, skillPath, locked, computedHash } = item;
         const changed =
           skillPath !== skill.entry.skillPath || computedHash !== skill.entry.computedHash;
         if (!changed && onDisk.has(skill.name)) {
@@ -2025,7 +2122,7 @@ export async function updateProjectSkills(
             !options.reportOutdated &&
             (await findRestorableProjectSkill(tempDir, skill.name, skill.entry, commit))
           ) {
-            await addSkillToLocalLock(skill.name, { ...skill.entry, commit });
+            pinsToWrite.push({ name: skill.name, entry: { ...skill.entry, commit } });
           }
           continue;
         }
@@ -2037,6 +2134,9 @@ export async function updateProjectSkills(
           continue;
         }
         pending.push({ skill, skillPath, locked, computedHash });
+      }
+      if (pinsToWrite.length > 0) {
+        await addSkillsToLocalLock(pinsToWrite);
       }
 
       // Check every update against the security audits before installing any.
@@ -2148,9 +2248,11 @@ export function printLegacyProjectSkills(
 
 export async function runUpdate(
   args: string[] = [],
-  mode: 'update' | 'check' = 'update'
+  mode: 'update' | 'check' = 'update',
+  config?: SkillsConfig
 ): Promise<void> {
   const options = parseUpdateOptions(args);
+  if (config) options.config = config;
   let outdatedCount = 0;
   let modifiedCount = 0;
   if (mode === 'check') {
