@@ -15,19 +15,11 @@ func writeDiscoverySkill(t *testing.T, root, dir, name string) {
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	content := "---\nname: " + name + "\ndescription: discovery test\n---\n"
-	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o644); err != nil {
-		t.Fatal(err)
+	content := "---\n"
+	if name != "" {
+		content += "name: " + name + "\n"
 	}
-}
-
-func writeNamelessDiscoverySkill(t *testing.T, root, dir string) {
-	t.Helper()
-	skillDir := filepath.Join(root, filepath.FromSlash(dir))
-	if err := os.MkdirAll(skillDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	content := "---\ndescription: discovery test\n---\n"
+	content += "description: discovery test\n---\n"
 	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -96,8 +88,8 @@ func TestDiscoverSkillDirs(t *testing.T) {
 		{
 			name: "fallback keeps nameless skills with shared basenames",
 			setup: func(t *testing.T, root string) {
-				writeNamelessDiscoverySkill(t, root, "a/shared")
-				writeNamelessDiscoverySkill(t, root, "b/shared")
+				writeDiscoverySkill(t, root, "a/shared", "")
+				writeDiscoverySkill(t, root, "b/shared", "")
 			},
 			want: []string{"a/shared", "b/shared"},
 		},

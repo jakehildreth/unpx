@@ -895,7 +895,7 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 		Mode:         lock.Mode(usedMode),
 	}
 	if opts.rename != "" {
-		entry.SkillName = originalSkillName(root)
+		entry.SkillName = skillFrontmatterName(root)
 	}
 	lk.Skills[name] = entry
 	if err := lock.Write(lp, lk); err != nil {
@@ -904,17 +904,6 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 
 	_, _ = fmt.Fprintf(out, "installed %s (%s) for %s\n", name, usedMode, strings.Join(installedAgents, ", "))
 	return nil
-}
-
-// originalSkillName returns the SKILL.md frontmatter name (the pre-rename
-// name) for the lock's skillName field.
-func originalSkillName(root string) string {
-	data, err := os.ReadFile(filepath.Join(root, "SKILL.md"))
-	if err != nil {
-		return ""
-	}
-	name, _ := parseFrontmatterName(string(data))
-	return name
 }
 
 // sourceLockValue mirrors upstream's lock `source` field: owner/repo for
