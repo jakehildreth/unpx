@@ -5,7 +5,9 @@ import { dirname, join, relative, resolve, sep } from 'path';
 import { isMap, parseDocument, type Document } from 'yaml';
 import { agents as agentConfigs } from '../agents/definitions.ts';
 import { diagnostics } from '../diagnostics.ts';
+import { splitExcludePatterns } from '../skills/discovery.ts';
 import { stripTerminalEscapes } from '../skills/sanitize.ts';
+import { WELLKNOWN_MAX_INDEX_EXPECTED, parseWellKnownMaxIndexBytes } from '../sources/wellknown.ts';
 import { CONFIG_SCHEMA_URL } from './paths.ts';
 import { CONFIG_KEY_PATHS, isGlobalOnlyKeyPath, type ConfigKeyPath } from './schema.ts';
 
@@ -43,7 +45,6 @@ function parseListInput(rawValues: readonly string[]): string[] {
   return [...new Set(items)];
 }
 
-/** Parse and validate CLI value arguments for `skills config set <key> <value...>`. */
 export function parseConfigSetValue(key: ConfigKeyPath, rawValues: readonly string[]): unknown {
   if (rawValues.length === 0) {
     throw diagnostics.SKILLS_OPTION_REQUIRES_VALUE({ option: key, value: 'a value' });
@@ -109,6 +110,16 @@ export function parseConfigSetValue(key: ConfigKeyPath, rawValues: readonly stri
       }
       return value;
     }
+    case 'git.submodules': {
+      const value = single();
+      if (value !== 'same-host' && value !== 'all') {
+        throw diagnostics.SKILLS_INVALID_OPTION_VALUE({
+          option: key,
+          expected: "'same-host' or 'all'",
+        });
+      }
+      return value;
+    }
     case 'telemetry':
     case 'lockfile':
     case 'fullDepth':
@@ -122,6 +133,16 @@ export function parseConfigSetValue(key: ConfigKeyPath, rawValues: readonly stri
         throw diagnostics.SKILLS_INVALID_OPTION_VALUE({
           option: key,
           expected: 'one or more owner/repo or owner/repo@skill entries',
+        });
+      }
+      return items;
+    }
+    case 'exclude': {
+      const items = [...new Set(rawValues.flatMap(splitExcludePatterns))];
+      if (items.length === 0) {
+        throw diagnostics.SKILLS_INVALID_OPTION_VALUE({
+          option: key,
+          expected: 'one or more skill names or glob patterns',
         });
       }
       return items;
@@ -142,6 +163,16 @@ export function parseConfigSetValue(key: ConfigKeyPath, rawValues: readonly stri
         throw diagnostics.SKILLS_INVALID_AGENTS({ invalid, valid });
       }
       return items;
+    }
+    case 'wellKnown.maxIndexSize': {
+      const value = single().trim();
+      if (parseWellKnownMaxIndexBytes(value) === null) {
+        throw diagnostics.SKILLS_INVALID_OPTION_VALUE({
+          option: key,
+          expected: WELLKNOWN_MAX_INDEX_EXPECTED,
+        });
+      }
+      return /^\d+$/.test(value) ? Number(value) : value;
     }
   }
 }
@@ -217,9 +248,6 @@ function serializeDocument(doc: Document): string {
   return output.endsWith('\n') ? output : `${output}\n`;
 }
 
-/**
- * Set a single config key in `filePath`, preserving existing YAML comments and formatting.
- */
 export async function setConfigValue(
   filePath: string,
   key: string,
@@ -236,8 +264,7 @@ export async function setConfigValue(
   const pathParts = key.split('.');
 
   if (pathParts[0] === 'audit' && pathParts.length === 2) {
-    // If `audit` is currently stored as a scalar boolean (e.g. `audit: false`),
-    // expand it to a map while preserving its enabled state.
+    // Expand boolean `audit` to a map before setting nested keys.
     const existingAudit = doc.get('audit');
     if (typeof existingAudit === 'boolean') {
       doc.set('audit', doc.createNode({ enabled: existingAudit }));
@@ -249,10 +276,6 @@ export async function setConfigValue(
   return parsedValue;
 }
 
-/**
- * Remove a key from `filePath`, preserving comments and pruning empty parent maps.
- * Returns `true` if the key existed and was removed, `false` otherwise.
- */
 export async function unsetConfigValue(
   filePath: string,
   key: string,
@@ -296,7 +319,7 @@ export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
       `# yaml-language-server: $schema=${CONFIG_SCHEMA_URL}`,
       '# Global skills CLI configuration (~/.config/skills/config.yaml)',
       '# Local project settings in ./skills.config.yaml override these per key',
-      '# (except global-only keys: scope, telemetry, audit).',
+      '# (except global-only keys: scope, telemetry, audit, git).',
       '',
       '# Default scope for commands: project | global',
       '# scope: global',
@@ -316,11 +339,22 @@ export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
       '#   exclude:',
       '#     - owner/repo',
       '',
+      '# Skill names or glob patterns to skip when installing',
+      '# exclude: []',
+      '',
+      '# Git clone settings',
+      '# git:',
+      '#   submodules: same-host   # same-host | all',
+      '',
       '# Target agent rules',
       '# agents:',
       '#   include: [claude-code, codex]',
       '#   exclude: []',
       '#   default: [claude-code]',
+      '',
+      '# Well-known discovery endpoints (default: 1MiB, max: 64MiB)',
+      '# wellKnown:',
+      '#   maxIndexSize: 1MiB',
       '',
     ].join('\n');
   }
@@ -328,7 +362,7 @@ export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
   return [
     `# yaml-language-server: $schema=${CONFIG_SCHEMA_URL}`,
     '# Project skills CLI configuration (./skills.config.yaml)',
-    '# Note: global-only keys (scope, telemetry, audit) belong in ~/.config/skills/config.yaml.',
+    '# Note: global-only keys (scope, telemetry, audit, git) belong in ~/.config/skills/config.yaml.',
     '',
     '# Install method: auto | symlink | copy',
     '# mode: auto',
@@ -342,6 +376,7 @@ export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
     '# Strictness & discovery',
     '# fullDepth: false',
     '# includeInternal: false',
+    '# exclude: []',
     '# duplicates: first   # first | error',
     '# symlinks: follow    # follow | reject',
     '',
@@ -351,10 +386,13 @@ export function buildStarterConfigTemplate(scope: 'local' | 'global'): string {
     '#   exclude: []',
     '#   default: [claude-code]',
     '',
+    '# Well-known discovery endpoints (default: 1MiB, max: 64MiB)',
+    '# wellKnown:',
+    '#   maxIndexSize: 1MiB',
+    '',
   ].join('\n');
 }
 
-/** Create a starter YAML config file at `filePath`. */
 export async function initConfigFile(
   filePath: string,
   options: { scope: 'local' | 'global'; force?: boolean }

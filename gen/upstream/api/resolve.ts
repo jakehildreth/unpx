@@ -4,7 +4,12 @@ import { fetchSource, releaseSource, type FetchedSource } from '../commands/add/
 import { diagnostics, withWarnings } from '../diagnostics.ts';
 import { getSkillDisplayName } from '../skills/discovery.ts';
 import { getHeadCommit } from '../sources/git.ts';
-import { lookupGitHubRepo, parseSource, withCanonicalGitHubRepo } from '../sources/parser.ts';
+import {
+  lookupGitHubRepo,
+  parseSource,
+  withCanonicalGitHubRepo,
+  withGitHubRepoInfoCache,
+} from '../sources/parser.ts';
 import type { ParsedSource, Skill } from '../types.ts';
 import { resolveConfig, type ResolvedConfig } from './config.ts';
 import type { ResolveOptions, SkillInfo, SkillSource } from './types.ts';
@@ -30,7 +35,9 @@ export async function resolveSource(
   options: ResolveOptions = {}
 ): Promise<SkillSource> {
   const config = resolveConfig(options);
-  return withWarnings(options.onWarning, () => openSource(source, config, [], options));
+  return withWarnings(options.onWarning, () =>
+    withGitHubRepoInfoCache(() => openSource(source, config, [], options))
+  );
 }
 
 export async function openSource(
@@ -74,6 +81,8 @@ export async function openSource(
     fullDepth: config.fullDepth,
     includeInternal: config.includeInternal || skillFilters.length > 0,
     includeDuplicateNames: true,
+    submodules: config.git.submodules,
+    maxIndexBytes: config.wellKnown.maxIndexSize,
   });
 
   if (!rawFetched.resolved) {

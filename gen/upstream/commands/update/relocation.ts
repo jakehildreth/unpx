@@ -17,15 +17,26 @@ function normalizeSkillPath(path: string): string {
   return path.replace(/\\/g, '/').replace(/\/+/g, '/');
 }
 
-/**
- * Resolve locked skills against their currently discovered locations.
- *
- * An exact locked path wins, even when same-name mirrors exist elsewhere in
- * the repository: every update installs from the locked folder. A missing
- * path is treated as a relocation only when exactly one discovered skill has
- * the same normalized name. Other ambiguous matches fail closed: they are
- * neither migrated nor offered for deletion.
- */
+/** Match locked `skillPath` in a GitHub tree (exact, else unique case-insensitive match; `null` if absent/ambiguous). */
+export function resolveTreeSkillPath(
+  treePaths: ReadonlySet<string>,
+  skillPath: string
+): string | null {
+  const normalized = normalizeSkillPath(skillPath);
+  if (treePaths.has(normalized)) return normalized;
+
+  const targetLower = normalized.toLowerCase();
+  let match: string | null = null;
+  for (const candidate of treePaths) {
+    if (candidate.toLowerCase() === targetLower) {
+      if (match !== null) return null;
+      match = candidate;
+    }
+  }
+  return match;
+}
+
+/** Resolve locked skills: exact path wins; missing path relocates only on a unique name match (ambiguous fails closed). */
 export function resolveSkillLocations(
   lockedSkillNames: string[],
   lockSkills: Record<string, { skillPath?: string; skillName?: string }>,
@@ -58,7 +69,6 @@ export function resolveSkillLocations(
     const entry = lockSkills[name];
     if (!entry?.skillPath) continue;
 
-    // A renamed skill is found by the name its source uses.
     const sourceName = entry.skillName ?? name;
     const normalizedLockedPath = normalizeSkillPath(entry.skillPath);
     if (discoveredPaths.has(normalizedLockedPath)) {
@@ -66,9 +76,7 @@ export function resolveSkillLocations(
       continue;
     }
 
-    // Locks written before skill discovery preserved on-disk casing can differ
-    // from the repo only in casing; match by case-insensitive path before
-    // falling back to name-based relocation.
+    // Try case-insensitive path match before name-based relocation for older lock casing.
     const candidates =
       pathsByLowerPath.get(normalizedLockedPath.toLowerCase()) ??
       pathsByName.get(normalizeSkillName(sourceName));
