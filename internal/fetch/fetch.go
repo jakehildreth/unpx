@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -114,19 +115,24 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
 	}
 
+	ok, err := checkArchiveLimits(downloadedFile, limits)
+	if err != nil {
+		_ = os.RemoveAll(tempDir)
+		return nil, fmt.Errorf("measure downloaded archive: %w", err)
+	}
+	if !ok {
+		_ = os.RemoveAll(tempDir)
+		return nil, errors.New("download is neither a SKILL.md nor a supported archive")
+	}
+
 	extractDir := filepath.Join(tempDir, "extract")
 	if err := os.MkdirAll(extractDir, 0o755); err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
-	ok, err := tryExtractArchive(downloadedFile, extractDir, limits)
-	if err != nil {
+	if _, err := tryExtractArchive(downloadedFile, extractDir, limits); err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
-	}
-	if !ok {
-		_ = os.RemoveAll(tempDir)
-		return nil, errors.New("download is neither a SKILL.md nor a supported archive")
 	}
 	rootDir := singleTopLevelDir(extractDir)
 	if rootDir == "" {
@@ -284,6 +290,171 @@ func isPathSafe(base, target string) bool {
 	return tg == b || strings.HasPrefix(tg, b+string(filepath.Separator))
 }
 
+type archiveMeasurement struct {
+	entries int64
+	bytes   int64
+}
+
+func (m archiveMeasurement) checkLimits(lim limits) error {
+	entryWord := "entries"
+	if m.entries == 1 {
+		entryWord = "entry"
+	}
+	if m.entries > int64(lim.extractMaxFiles) {
+		return fmt.Errorf("archive measurement: %d %s, %d uncompressed bytes; exceeds configured entry limit %d; interactive confirmation required", m.entries, entryWord, m.bytes, lim.extractMaxFiles)
+	}
+	if m.bytes > lim.extractMaxBytes {
+		return fmt.Errorf("archive measurement: %d %s, %d uncompressed bytes; exceeds configured uncompressed size limit %d bytes; interactive confirmation required", m.entries, entryWord, m.bytes, lim.extractMaxBytes)
+	}
+	return nil
+}
+
+type archiveForm int
+
+const (
+	archiveUnknown archiveForm = iota
+	archiveZip
+	archiveTar
+	archiveTarGzip
+)
+
+func detectArchive(filePath string) (archiveForm, error) {
+	header := make([]byte, 512)
+	f, err := os.Open(filePath)
+	if err != nil {
+		return archiveUnknown, err
+	}
+	n, _ := f.Read(header)
+	_ = f.Close()
+	header = header[:n]
+
+	if n >= 2 && header[0] == 0x50 && header[1] == 0x4b {
+		return archiveZip, nil
+	}
+	if n >= 2 && header[0] == 0x1f && header[1] == 0x8b {
+		return archiveTarGzip, nil
+	}
+	if n >= 262 && string(header[257:262]) == "ustar" {
+		return archiveTar, nil
+	}
+	if n == 512 && (validV7TarHeader(header) || zeroTarHeader(header)) {
+		return archiveTar, nil
+	}
+	return archiveUnknown, nil
+}
+
+func validV7TarHeader(header []byte) bool {
+	text := strings.Trim(string(header[148:156]), " \x00")
+	stored, err := strconv.ParseInt(text, 8, 64)
+	if err != nil {
+		return false
+	}
+	var unsigned, signed int64
+	for i, b := range header {
+		if i >= 148 && i < 156 {
+			b = ' '
+		}
+		unsigned += int64(b)
+		signed += int64(int8(b))
+	}
+	return stored == unsigned || stored == signed
+}
+
+func zeroTarHeader(header []byte) bool {
+	for _, b := range header {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func checkArchiveLimits(filePath string, lim limits) (bool, error) {
+	measurement, ok, err := measureArchive(filePath)
+	if err != nil || !ok {
+		return ok, err
+	}
+	return true, measurement.checkLimits(lim)
+}
+
+func measureArchive(filePath string) (archiveMeasurement, bool, error) {
+	form, err := detectArchive(filePath)
+	if err != nil {
+		return archiveMeasurement{}, false, err
+	}
+	switch form {
+	case archiveZip:
+		measurement, err := measureZip(filePath)
+		return measurement, true, err
+	case archiveTar, archiveTarGzip:
+		measurement, err := measureTar(filePath, form)
+		return measurement, true, err
+	default:
+		return archiveMeasurement{}, false, nil
+	}
+}
+
+func measureZip(filePath string) (archiveMeasurement, error) {
+	r, err := zip.OpenReader(filePath)
+	if err != nil {
+		return archiveMeasurement{}, err
+	}
+	defer func() { _ = r.Close() }()
+	var measurement archiveMeasurement
+	for _, f := range r.File {
+		safe := validateArchivePath(f.Name)
+		if safe == "" && !strings.HasSuffix(f.Name, "/") {
+			return archiveMeasurement{}, fmt.Errorf("archive entry %q is an unsafe path", f.Name)
+		}
+		measurement.entries++
+		measurement.bytes += int64(f.UncompressedSize64)
+	}
+	return measurement, nil
+}
+
+func openTarReader(filePath string, form archiveForm) (*tar.Reader, func(), error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if form != archiveTarGzip {
+		return tar.NewReader(f), func() { _ = f.Close() }, nil
+	}
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return tar.NewReader(gz), func() {
+		_ = gz.Close()
+		_ = f.Close()
+	}, nil
+}
+
+func measureTar(filePath string, form archiveForm) (archiveMeasurement, error) {
+	tr, closeReader, err := openTarReader(filePath, form)
+	if err != nil {
+		return archiveMeasurement{}, err
+	}
+	defer closeReader()
+	var measurement archiveMeasurement
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return measurement, nil
+		}
+		if err != nil {
+			return archiveMeasurement{}, err
+		}
+		safe := validateArchivePath(hdr.Name)
+		if safe == "" && hdr.Typeflag != tar.TypeDir {
+			return archiveMeasurement{}, fmt.Errorf("archive entry %q is an unsafe path", hdr.Name)
+		}
+		measurement.entries++
+		measurement.bytes += hdr.Size
+	}
+}
+
 type extractState struct {
 	bytes, entries int64
 }
@@ -347,33 +518,12 @@ func extractZip(filePath, extractDir string, lim limits) error {
 	return nil
 }
 
-func extractTar(filePath, extractDir string, lim limits) error {
-	f, err := os.Open(filePath)
+func extractTar(filePath, extractDir string, lim limits, form archiveForm) error {
+	tr, closeReader, err := openTarReader(filePath, form)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-
-	var r io.Reader = f
-	// Detect gzip by magic bytes.
-	var magic [2]byte
-	if _, err := io.ReadFull(f, magic[:]); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = gz.Close() }()
-		r = gz
-	} else {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-	}
-
-	tr := tar.NewReader(r)
+	defer closeReader()
 	var st extractState
 	for {
 		hdr, err := tr.Next()
@@ -420,37 +570,24 @@ func extractTar(filePath, extractDir string, lim limits) error {
 // tryExtractArchive detects zip/gzip/tar by magic and extracts. Returns
 // (false, nil) when the file is not a recognizable archive.
 func tryExtractArchive(filePath, extractDir string, lim limits) (bool, error) {
-	header := make([]byte, 512)
-	f, err := os.Open(filePath)
+	form, err := detectArchive(filePath)
 	if err != nil {
 		return false, err
 	}
-	n, _ := f.Read(header)
-	_ = f.Close()
-	header = header[:n]
-
-	isZip := n >= 2 && header[0] == 0x50 && header[1] == 0x4b
-	isGzip := n >= 2 && header[0] == 0x1f && header[1] == 0x8b
 
 	var extractErr error
-	switch {
-	case isZip:
+	switch form {
+	case archiveZip:
 		extractErr = extractZip(filePath, extractDir, lim)
-	case isGzip:
-		extractErr = extractTar(filePath, extractDir, lim)
+	case archiveTar, archiveTarGzip:
+		extractErr = extractTar(filePath, extractDir, lim, form)
 	default:
-		extractErr = extractTar(filePath, extractDir, lim)
+		return false, nil
 	}
 	if extractErr == nil {
 		return true, nil
 	}
-	// Not an archive, or a rejected one. Reset the extract dir.
-	_ = os.RemoveAll(extractDir)
-	_ = os.MkdirAll(extractDir, 0o755)
-	if strings.Contains(extractErr.Error(), "unsafe path") || strings.Contains(extractErr.Error(), "escapes") {
-		return false, extractErr // rejected archive: refuse, don't fall through
-	}
-	return false, nil
+	return false, extractErr
 }
 
 // singleTopLevelDir returns the single visible top-level directory in dir, or

@@ -7,6 +7,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,7 +28,7 @@ description: Extract text from PDFs
 // tarWriter wraps archive/tar.Writer for tests.
 type tarWriter struct{ w *tar.Writer }
 
-func newTarWriter(gw *gzip.Writer) *tarWriter { return &tarWriter{w: tar.NewWriter(gw)} }
+func newTarWriter(w io.Writer) *tarWriter { return &tarWriter{w: tar.NewWriter(w)} }
 
 func (t *tarWriter) addFile(tb testing.TB, name, content string) {
 	tb.Helper()
@@ -79,6 +81,187 @@ func tarGz(t *testing.T, top string, files map[string]string) []byte {
 		t.Fatal(err)
 	}
 	return buf.Bytes()
+}
+
+func tarArchive(t *testing.T, top string, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := newTarWriter(&buf)
+	for name, content := range files {
+		tw.addFile(t, top+"/"+name, content)
+	}
+	tw.close(t)
+	return buf.Bytes()
+}
+
+func v7TarArchive(t *testing.T, top string, files map[string]string, signed bool) []byte {
+	t.Helper()
+	payload := tarArchive(t, top, files)
+	header := payload[:512]
+	for i := 257; i < 263; i++ {
+		header[i] = 0
+	}
+	if signed {
+		header[265] = 0x80
+	}
+	for i := 148; i < 156; i++ {
+		header[i] = ' '
+	}
+	checksum := 0
+	for _, b := range header {
+		if signed {
+			checksum += int(int8(b))
+		} else {
+			checksum += int(b)
+		}
+	}
+	copy(header[148:156], fmt.Sprintf("%06o\x00 ", checksum))
+	return payload
+}
+
+func servePayload(t *testing.T, payload []byte) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestDownloadMeasuresArchivesBeforeExtraction(t *testing.T) {
+	files := map[string]string{"SKILL.md": skillMD, "second.txt": "second"}
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "zip", payload: zipArchive(t, "repo-main", files)},
+		{name: "tar", payload: tarArchive(t, "repo-main", files)},
+		{name: "tar.gz", payload: tarGz(t, "repo-main", files)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempRoot := t.TempDir()
+			t.Setenv("TMPDIR", tempRoot)
+			srv := servePayload(t, tt.payload)
+
+			_, err := Download(srv.URL, Options{ExtractMaxFiles: 1})
+			if err == nil {
+				t.Fatal("over-entry archive must be rejected")
+			}
+			for _, want := range []string{"measure downloaded archive", "2 entries", "uncompressed bytes", "configured entry limit 1", "interactive confirmation required"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "neither a SKILL.md nor a supported archive") {
+				t.Errorf("recognized archive returned generic error: %v", err)
+			}
+			entries, readErr := os.ReadDir(tempRoot)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if len(entries) != 0 {
+				t.Errorf("rejected measurement left files behind: %v", entries)
+			}
+		})
+	}
+}
+
+func TestDownloadV7Tar(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		signed bool
+	}{
+		{name: "unsigned checksum"},
+		{name: "signed checksum with high-bit header content", signed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := servePayload(t, v7TarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD}, tt.signed))
+
+			got, err := Download(srv.URL, Options{})
+			if err != nil {
+				t.Fatalf("Download V7 tar: %v", err)
+			}
+			defer func() { _ = os.RemoveAll(got.TempDir) }()
+			if _, err := os.Stat(filepath.Join(got.RootDir, "SKILL.md")); err != nil {
+				t.Errorf("SKILL.md missing from V7 tar: %v", err)
+			}
+		})
+	}
+}
+
+func TestDownloadOverByteMeasurementError(t *testing.T) {
+	srv := servePayload(t, zipArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD}))
+
+	_, err := Download(srv.URL, Options{ExtractMaxBytes: 4})
+	if err == nil {
+		t.Fatal("over-byte archive must be rejected")
+	}
+	for _, want := range []string{"1 entry", "67 uncompressed bytes", "configured uncompressed size limit 4 bytes", "interactive confirmation required"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+func TestDownloadTruncatedUSTARHeader(t *testing.T) {
+	payload := tarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	for _, size := range []int{262, 384, 511} {
+		t.Run(fmt.Sprintf("%d bytes", size), func(t *testing.T) {
+			srv := servePayload(t, payload[:size])
+			_, err := Download(srv.URL, Options{})
+			if err == nil {
+				t.Fatal("truncated USTAR header must be rejected")
+			}
+			if !strings.Contains(err.Error(), "unexpected EOF") {
+				t.Errorf("error should preserve truncation cause, got: %v", err)
+			}
+			if strings.Contains(err.Error(), "neither a SKILL.md nor a supported archive") {
+				t.Errorf("truncated USTAR returned generic error: %v", err)
+			}
+		})
+	}
+}
+
+func TestDownloadCorruptArchivesRetainFailureCause(t *testing.T) {
+	validZip := zipArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	validTar := tarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	validTarGz := tarGz(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	corruptTarGz := append([]byte(nil), validTarGz...)
+	corruptTarGz[2] = 0
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "zip", payload: validZip[:len(validZip)-20]},
+		{name: "tar", payload: validTar[:len(validTar)-100]},
+		{name: "tar.gz", payload: corruptTarGz},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := servePayload(t, tt.payload)
+			_, err := Download(srv.URL, Options{})
+			if err == nil {
+				t.Fatal("corrupt archive must be rejected")
+			}
+			if strings.Contains(err.Error(), "neither a SKILL.md nor a supported archive") {
+				t.Errorf("corrupt archive returned generic error: %v", err)
+			}
+		})
+	}
+}
+
+func TestDownloadExtractLimitEnvironmentOverride(t *testing.T) {
+	t.Setenv("SKILLS_EXTRACT_MAX_FILES", "1")
+	srv := servePayload(t, zipArchive(t, "repo-main", map[string]string{
+		"SKILL.md":   skillMD,
+		"second.txt": "second",
+	}))
+
+	_, err := Download(srv.URL, Options{ExtractMaxFiles: 10})
+	if err == nil || !strings.Contains(err.Error(), "configured entry limit 1") {
+		t.Fatalf("environment override was not applied: %v", err)
+	}
 }
 
 // TestDownloadSkillMD verifies a raw SKILL.md download lands as kind skill-md.
