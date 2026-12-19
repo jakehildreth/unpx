@@ -334,7 +334,7 @@ func TestWellKnownV2ArchivesMeasureBeforeExtraction(t *testing.T) {
 			if err == nil {
 				t.Fatal("over-entry well-known archive must be rejected")
 			}
-			for _, want := range []string{"2 entries", "uncompressed bytes", "configured entry limit 1", "interactive confirmation required"} {
+			for _, want := range []string{"measure well-known archive", "2 entries", "uncompressed bytes", "configured entry limit 1", "interactive confirmation required"} {
 				if !strings.Contains(err.Error(), want) {
 					t.Errorf("error %q does not contain %q", err, want)
 				}

@@ -118,7 +118,7 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 	ok, err := checkArchiveLimits(downloadedFile, limits)
 	if err != nil {
 		_ = os.RemoveAll(tempDir)
-		return nil, err
+		return nil, fmt.Errorf("measure downloaded archive: %w", err)
 	}
 	if !ok {
 		_ = os.RemoveAll(tempDir)

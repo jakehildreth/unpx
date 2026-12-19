@@ -369,7 +369,7 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 	ok, err := checkArchiveLimits(artifact, lim)
 	if err != nil {
 		_ = os.RemoveAll(tempDir)
-		return nil, err
+		return nil, fmt.Errorf("measure well-known archive: %w", err)
 	}
 	if !ok {
 		_ = os.RemoveAll(tempDir)
