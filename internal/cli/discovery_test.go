@@ -38,24 +38,67 @@ func relativeSkillDirs(t *testing.T, root string, dirs []string) []string {
 	return relative
 }
 
-func TestDiscoverSkillDirsPriorityOrderAndContainerDepth(t *testing.T) {
-	root := t.TempDir()
-	writeDiscoverySkill(t, root, "root-skill", "root-skill")
-	writeDiscoverySkill(t, root, "skills/standard-skill", "standard-skill")
-	writeDiscoverySkill(t, root, ".agents/skills/agent-skill", "agent-skill")
-	writeDiscoverySkill(t, root, ".claude/skills/claude-skill", "claude-skill")
-	writeDiscoverySkill(t, root, "skills/one/two/three/deep-skill", "deep-skill")
-	writeDiscoverySkill(t, root, "fallback-only/fallback-skill", "fallback-skill")
-
-	got := relativeSkillDirs(t, root, discoverSkillDirs(root))
-	want := []string{
-		"root-skill",
-		"skills/standard-skill",
-		".agents/skills/agent-skill",
-		".claude/skills/claude-skill",
+func TestDiscoverSkillDirs(t *testing.T) {
+	tests := []struct {
+		name      string
+		fullDepth bool
+		setup     func(t *testing.T, root string)
+		want      []string
+	}{
+		{
+			name: "priority order and container depth",
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, "root-skill", "root-skill")
+				writeDiscoverySkill(t, root, "skills/standard-skill", "standard-skill")
+				writeDiscoverySkill(t, root, ".agents/skills/agent-skill", "agent-skill")
+				writeDiscoverySkill(t, root, ".claude/skills/claude-skill", "claude-skill")
+				writeDiscoverySkill(t, root, "skills/one/two/three/deep-skill", "deep-skill")
+				writeDiscoverySkill(t, root, "fallback-only/fallback-skill", "fallback-skill")
+			},
+			want: []string{
+				"root-skill",
+				"skills/standard-skill",
+				".agents/skills/agent-skill",
+				".claude/skills/claude-skill",
+			},
+		},
+		{
+			name: "root skill short circuits priority search",
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, ".", "root")
+				writeDiscoverySkill(t, root, "skills/nested", "nested")
+			},
+			want: []string{"."},
+		},
+		{
+			name: "fallback is deterministic and skips git",
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, "z-last/nested/skill", "z-last")
+				writeDiscoverySkill(t, root, "a-first/skill", "a-first")
+				writeDiscoverySkill(t, root, ".git/hidden-skill", "hidden")
+			},
+			want: []string{"a-first/skill", "z-last/nested/skill"},
+		},
+		{
+			name:      "full depth resolves priority directory casing",
+			fullDepth: true,
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, ".", "root")
+				writeDiscoverySkill(t, root, "Skills/one", "one")
+				writeDiscoverySkill(t, root, "aaa/fallback", "fallback")
+			},
+			want: []string{".", "Skills/one", "aaa/fallback"},
+		},
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("discoverSkillDirs() = %v, want %v", got, want)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			tt.setup(t, root)
+			got := relativeSkillDirs(t, root, discoverSkillDirsWithFullDepth(root, tt.fullDepth))
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("discoverSkillDirsWithFullDepth() = %v, want %v", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -137,18 +180,6 @@ func TestAddSymlinkedLocalSource(t *testing.T) {
 	}
 }
 
-func TestDiscoverSkillDirsRootSkillShortCircuitsPrioritySearch(t *testing.T) {
-	root := t.TempDir()
-	writeDiscoverySkill(t, root, ".", "root")
-	writeDiscoverySkill(t, root, "skills/nested", "nested")
-
-	got := relativeSkillDirs(t, root, discoverSkillDirs(root))
-	want := []string{"."}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("discoverSkillDirs() = %v, want %v", got, want)
-	}
-}
-
 func TestAddRejectsOutOfRootPrioritySymlink(t *testing.T) {
 	root := t.TempDir()
 	outside := t.TempDir()
@@ -208,19 +239,6 @@ func TestDiscoverSkillDirsBlockedSkillRemainsLeaf(t *testing.T) {
 
 	got := relativeSkillDirs(t, root, discoverSkillDirs(root))
 	want := []string{"skills/ok"}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("discoverSkillDirs() = %v, want %v", got, want)
-	}
-}
-
-func TestDiscoverSkillDirsFallbackIsDeterministicAndSkipsGit(t *testing.T) {
-	root := t.TempDir()
-	writeDiscoverySkill(t, root, "z-last/nested/skill", "z-last")
-	writeDiscoverySkill(t, root, "a-first/skill", "a-first")
-	writeDiscoverySkill(t, root, ".git/hidden-skill", "hidden")
-
-	got := relativeSkillDirs(t, root, discoverSkillDirs(root))
-	want := []string{"a-first/skill", "z-last/nested/skill"}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("discoverSkillDirs() = %v, want %v", got, want)
 	}

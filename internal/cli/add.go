@@ -513,12 +513,8 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 	searchDirs := append([]string{}, standardSkillDirs...)
 	searchDirs = append(searchDirs, agentProjectSkillDirs()...)
 	for _, dir := range searchDirs {
-		candidate := filepath.Join(root, filepath.FromSlash(dir))
-		realCandidate, ok := realPathWithinRoot(realRoot, candidate)
-		if !ok {
-			continue
-		}
-		if info, err := os.Stat(realCandidate); err == nil && info.IsDir() {
+		candidate, ok := resolveRealCase(root, dir, realRoot)
+		if ok {
 			priorityDirs = append(priorityDirs, candidate)
 		}
 	}
@@ -577,6 +573,51 @@ func agentProjectSkillDirs() []string {
 	}
 	sort.Strings(dirs)
 	return dirs
+}
+
+// resolveRealCase resolves each relative path segment to its on-disk casing.
+// Every segment is contained before the next directory is read.
+func resolveRealCase(root, relPath, realRoot string) (string, bool) {
+	current := root
+	for _, segment := range strings.Split(filepath.ToSlash(relPath), "/") {
+		if segment == "" || segment == "." {
+			continue
+		}
+		entries, err := os.ReadDir(current)
+		if err != nil {
+			return "", false
+		}
+
+		var match os.DirEntry
+		for _, entry := range entries {
+			if entry.Name() == segment && (entry.IsDir() || entry.Type()&os.ModeSymlink != 0) {
+				match = entry
+				break
+			}
+		}
+		if match == nil {
+			for _, entry := range entries {
+				if strings.EqualFold(entry.Name(), segment) && (entry.IsDir() || entry.Type()&os.ModeSymlink != 0) {
+					match = entry
+					break
+				}
+			}
+		}
+		if match == nil {
+			return "", false
+		}
+
+		next := filepath.Join(current, match.Name())
+		realNext, ok := realPathWithinRoot(realRoot, next)
+		if !ok {
+			return "", false
+		}
+		if info, err := os.Stat(realNext); err != nil || !info.IsDir() {
+			return "", false
+		}
+		current = next
+	}
+	return current, true
 }
 
 // collectSkillDirs walks a priority container to maxDepth. A directory with
