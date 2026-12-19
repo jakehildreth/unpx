@@ -307,6 +307,49 @@ func TestWellKnownV2Archive(t *testing.T) {
 	}
 }
 
+func TestWellKnownV2ArchivesMeasureBeforeExtraction(t *testing.T) {
+	files := map[string]string{"SKILL.md": skillMD, "second.txt": "second"}
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "zip", payload: zipArchive(t, "pkg", files)},
+		{name: "tar", payload: tarArchive(t, "pkg", files)},
+		{name: "tar.gz", payload: tarGz(t, "pkg", files)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempRoot := t.TempDir()
+			t.Setenv("TMPDIR", tempRoot)
+			srv := servePayload(t, tt.payload)
+			entry := WellKnownEntry{
+				Version:     "0.2.0",
+				Name:        "pkg",
+				Type:        "archive",
+				ArtifactURL: srv.URL,
+				Digest:      fmt.Sprintf("sha256:%x", sha256.Sum256(tt.payload)),
+			}
+
+			_, err := WellKnownSkill(entry, Options{ExtractMaxFiles: 1})
+			if err == nil {
+				t.Fatal("over-entry well-known archive must be rejected")
+			}
+			for _, want := range []string{"2 entries", "uncompressed bytes", "configured entry limit 1", "interactive confirmation required"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+			entries, readErr := os.ReadDir(tempRoot)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if len(entries) != 0 {
+				t.Errorf("rejected measurement left files behind: %v", entries)
+			}
+		})
+	}
+}
+
 // TestWellKnownV2DigestMismatch verifies a tampered artifact is refused.
 func TestWellKnownV2DigestMismatch(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

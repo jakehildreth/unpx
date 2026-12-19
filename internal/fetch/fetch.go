@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -114,7 +115,7 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
 	}
 
-	measurement, ok, err := measureArchive(downloadedFile)
+	ok, err := checkArchiveLimits(downloadedFile, limits)
 	if err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
@@ -122,10 +123,6 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 	if !ok {
 		_ = os.RemoveAll(tempDir)
 		return nil, errors.New("download is neither a SKILL.md nor a supported archive")
-	}
-	if err := measurement.checkLimits(limits); err != nil {
-		_ = os.RemoveAll(tempDir)
-		return nil, err
 	}
 
 	extractDir := filepath.Join(tempDir, "extract")
@@ -312,25 +309,81 @@ func (m archiveMeasurement) checkLimits(lim limits) error {
 	return nil
 }
 
-func measureArchive(filePath string) (archiveMeasurement, bool, error) {
+type archiveForm int
+
+const (
+	archiveUnknown archiveForm = iota
+	archiveZip
+	archiveTar
+	archiveTarGzip
+)
+
+func detectArchive(filePath string) (archiveForm, error) {
 	header := make([]byte, 512)
 	f, err := os.Open(filePath)
 	if err != nil {
-		return archiveMeasurement{}, false, err
+		return archiveUnknown, err
 	}
 	n, _ := f.Read(header)
 	_ = f.Close()
 	header = header[:n]
 
-	isZip := n >= 2 && header[0] == 0x50 && header[1] == 0x4b
-	isGzip := n >= 2 && header[0] == 0x1f && header[1] == 0x8b
-	isTar := n >= 262 && string(header[257:262]) == "ustar"
-	switch {
-	case isZip:
+	if n >= 2 && header[0] == 0x50 && header[1] == 0x4b {
+		return archiveZip, nil
+	}
+	if n >= 2 && header[0] == 0x1f && header[1] == 0x8b {
+		return archiveTarGzip, nil
+	}
+	if n == 512 && (string(header[257:262]) == "ustar" || validV7TarHeader(header) || zeroTarHeader(header)) {
+		return archiveTar, nil
+	}
+	return archiveUnknown, nil
+}
+
+func validV7TarHeader(header []byte) bool {
+	text := strings.Trim(string(header[148:156]), " \x00")
+	stored, err := strconv.ParseInt(text, 8, 64)
+	if err != nil {
+		return false
+	}
+	var computed int64
+	for i, b := range header {
+		if i >= 148 && i < 156 {
+			b = ' '
+		}
+		computed += int64(b)
+	}
+	return stored == computed
+}
+
+func zeroTarHeader(header []byte) bool {
+	for _, b := range header {
+		if b != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func checkArchiveLimits(filePath string, lim limits) (bool, error) {
+	measurement, ok, err := measureArchive(filePath)
+	if err != nil || !ok {
+		return ok, err
+	}
+	return true, measurement.checkLimits(lim)
+}
+
+func measureArchive(filePath string) (archiveMeasurement, bool, error) {
+	form, err := detectArchive(filePath)
+	if err != nil {
+		return archiveMeasurement{}, false, err
+	}
+	switch form {
+	case archiveZip:
 		measurement, err := measureZip(filePath)
 		return measurement, true, err
-	case isGzip, isTar:
-		measurement, err := measureTar(filePath)
+	case archiveTar, archiveTarGzip:
+		measurement, err := measureTar(filePath, form)
 		return measurement, true, err
 	default:
 		return archiveMeasurement{}, false, nil
@@ -355,30 +408,31 @@ func measureZip(filePath string) (archiveMeasurement, error) {
 	return measurement, nil
 }
 
-func measureTar(filePath string) (archiveMeasurement, error) {
+func openTarReader(filePath string, form archiveForm) (*tar.Reader, func(), error) {
 	f, err := os.Open(filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	if form != archiveTarGzip {
+		return tar.NewReader(f), func() { _ = f.Close() }, nil
+	}
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, nil, err
+	}
+	return tar.NewReader(gz), func() {
+		_ = gz.Close()
+		_ = f.Close()
+	}, nil
+}
+
+func measureTar(filePath string, form archiveForm) (archiveMeasurement, error) {
+	tr, closeReader, err := openTarReader(filePath, form)
 	if err != nil {
 		return archiveMeasurement{}, err
 	}
-	defer func() { _ = f.Close() }()
-
-	var r io.Reader = f
-	var magic [2]byte
-	if _, err := io.ReadFull(f, magic[:]); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return archiveMeasurement{}, err
-		}
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return archiveMeasurement{}, err
-		}
-		defer func() { _ = gz.Close() }()
-		r = gz
-	} else if _, err := f.Seek(0, io.SeekStart); err != nil {
-		return archiveMeasurement{}, err
-	}
-
-	tr := tar.NewReader(r)
+	defer closeReader()
 	var measurement archiveMeasurement
 	for {
 		hdr, err := tr.Next()
@@ -460,33 +514,12 @@ func extractZip(filePath, extractDir string, lim limits) error {
 	return nil
 }
 
-func extractTar(filePath, extractDir string, lim limits) error {
-	f, err := os.Open(filePath)
+func extractTar(filePath, extractDir string, lim limits, form archiveForm) error {
+	tr, closeReader, err := openTarReader(filePath, form)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = f.Close() }()
-
-	var r io.Reader = f
-	// Detect gzip by magic bytes.
-	var magic [2]byte
-	if _, err := io.ReadFull(f, magic[:]); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-		gz, err := gzip.NewReader(f)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = gz.Close() }()
-		r = gz
-	} else {
-		if _, err := f.Seek(0, io.SeekStart); err != nil {
-			return err
-		}
-	}
-
-	tr := tar.NewReader(r)
+	defer closeReader()
 	var st extractState
 	for {
 		hdr, err := tr.Next()
@@ -533,26 +566,19 @@ func extractTar(filePath, extractDir string, lim limits) error {
 // tryExtractArchive detects zip/gzip/tar by magic and extracts. Returns
 // (false, nil) when the file is not a recognizable archive.
 func tryExtractArchive(filePath, extractDir string, lim limits) (bool, error) {
-	header := make([]byte, 512)
-	f, err := os.Open(filePath)
+	form, err := detectArchive(filePath)
 	if err != nil {
 		return false, err
 	}
-	n, _ := f.Read(header)
-	_ = f.Close()
-	header = header[:n]
-
-	isZip := n >= 2 && header[0] == 0x50 && header[1] == 0x4b
-	isGzip := n >= 2 && header[0] == 0x1f && header[1] == 0x8b
 
 	var extractErr error
-	switch {
-	case isZip:
+	switch form {
+	case archiveZip:
 		extractErr = extractZip(filePath, extractDir, lim)
-	case isGzip:
-		extractErr = extractTar(filePath, extractDir, lim)
+	case archiveTar, archiveTarGzip:
+		extractErr = extractTar(filePath, extractDir, lim, form)
 	default:
-		extractErr = extractTar(filePath, extractDir, lim)
+		return false, nil
 	}
 	if extractErr == nil {
 		return true, nil

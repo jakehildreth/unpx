@@ -7,6 +7,8 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -26,7 +28,7 @@ description: Extract text from PDFs
 // tarWriter wraps archive/tar.Writer for tests.
 type tarWriter struct{ w *tar.Writer }
 
-func newTarWriter(gw *gzip.Writer) *tarWriter { return &tarWriter{w: tar.NewWriter(gw)} }
+func newTarWriter(w io.Writer) *tarWriter { return &tarWriter{w: tar.NewWriter(w)} }
 
 func (t *tarWriter) addFile(tb testing.TB, name, content string) {
 	tb.Helper()
@@ -84,19 +86,30 @@ func tarGz(t *testing.T, top string, files map[string]string) []byte {
 func tarArchive(t *testing.T, top string, files map[string]string) []byte {
 	t.Helper()
 	var buf bytes.Buffer
-	tw := tar.NewWriter(&buf)
+	tw := newTarWriter(&buf)
 	for name, content := range files {
-		if err := tw.WriteHeader(&tar.Header{Name: top + "/" + name, Mode: 0o644, Size: int64(len(content))}); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := tw.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
+		tw.addFile(t, top+"/"+name, content)
 	}
-	if err := tw.Close(); err != nil {
-		t.Fatal(err)
-	}
+	tw.close(t)
 	return buf.Bytes()
+}
+
+func v7TarArchive(t *testing.T, top string, files map[string]string) []byte {
+	t.Helper()
+	payload := tarArchive(t, top, files)
+	header := payload[:512]
+	for i := 257; i < 263; i++ {
+		header[i] = 0
+	}
+	for i := 148; i < 156; i++ {
+		header[i] = ' '
+	}
+	checksum := 0
+	for _, b := range header {
+		checksum += int(b)
+	}
+	copy(header[148:156], fmt.Sprintf("%06o\x00 ", checksum))
+	return payload
 }
 
 func servePayload(t *testing.T, payload []byte) *httptest.Server {
@@ -144,6 +157,19 @@ func TestDownloadMeasuresArchivesBeforeExtraction(t *testing.T) {
 				t.Errorf("rejected measurement left files behind: %v", entries)
 			}
 		})
+	}
+}
+
+func TestDownloadV7Tar(t *testing.T) {
+	srv := servePayload(t, v7TarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD}))
+
+	got, err := Download(srv.URL, Options{})
+	if err != nil {
+		t.Fatalf("Download V7 tar: %v", err)
+	}
+	defer func() { _ = os.RemoveAll(got.TempDir) }()
+	if _, err := os.Stat(filepath.Join(got.RootDir, "SKILL.md")); err != nil {
+		t.Errorf("SKILL.md missing from V7 tar: %v", err)
 	}
 }
 

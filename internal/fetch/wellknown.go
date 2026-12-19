@@ -366,12 +366,7 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
 	}
 
-	extractDir := filepath.Join(tempDir, "extract")
-	if err := os.MkdirAll(extractDir, 0o755); err != nil {
-		_ = os.RemoveAll(tempDir)
-		return nil, err
-	}
-	ok, err := tryExtractArchive(artifact, extractDir, lim)
+	ok, err := checkArchiveLimits(artifact, lim)
 	if err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
@@ -379,6 +374,16 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 	if !ok {
 		_ = os.RemoveAll(tempDir)
 		return nil, errors.New("well-known archive artifact is not a supported archive")
+	}
+
+	extractDir := filepath.Join(tempDir, "extract")
+	if err := os.MkdirAll(extractDir, 0o755); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return nil, err
+	}
+	if _, err := tryExtractArchive(artifact, extractDir, lim); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return nil, err
 	}
 	rootDir := singleTopLevelDir(extractDir)
 	if rootDir == "" {
