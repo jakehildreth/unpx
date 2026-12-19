@@ -20,7 +20,7 @@ Upstream reference: `gen/upstream/` at the commit in `gen/upstream/PIN`.
 | Flag | Status | Notes |
 |---|---|---|
 | `-g` / `--global` | implemented | global store `~/.agents/skills` |
-| `-y` / `--yes` | implemented | skips every prompt |
+| `-y` / `--yes` | implemented | skips installation prompts; mandatory interactive archive-safety confirmation still applies |
 | `-l` / `--list` | excluded (v1) | lists skills in a source without installing; planned for M3 |
 | `--all` | implemented | installs to every agent in the table |
 | `-a` / `--agent` | implemented | repeatable, comma-separated; skips the agent picker |

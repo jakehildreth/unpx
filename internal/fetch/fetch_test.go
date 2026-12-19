@@ -47,33 +47,24 @@ func (t *tarWriter) close(tb testing.TB) {
 	}
 }
 
-// zipArchive builds a zip containing name→content files under a top dir.
+// zipArchive builds a deflated zip containing name→content files under a top dir.
 func zipArchive(t *testing.T, top string, files map[string]string) []byte {
 	t.Helper()
-	var buf bytes.Buffer
-	w := zip.NewWriter(&buf)
-	for name, content := range files {
-		f, err := w.Create(top + "/" + name)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := f.Write([]byte(content)); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := w.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buf.Bytes()
+	return zipArchiveWithMethod(t, top, files, zip.Deflate)
 }
 
 // storedZipArchive builds an uncompressed zip for checksum failure tests.
 func storedZipArchive(t *testing.T, top string, files map[string]string) []byte {
 	t.Helper()
+	return zipArchiveWithMethod(t, top, files, zip.Store)
+}
+
+func zipArchiveWithMethod(t *testing.T, top string, files map[string]string, method uint16) []byte {
+	t.Helper()
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
 	for name, content := range files {
-		f, err := w.CreateHeader(&zip.FileHeader{Name: top + "/" + name, Method: zip.Store})
+		f, err := w.CreateHeader(&zip.FileHeader{Name: top + "/" + name, Method: method})
 		if err != nil {
 			t.Fatal(err)
 		}
