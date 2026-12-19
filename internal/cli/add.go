@@ -383,8 +383,8 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 		}
 	}
 
-	// Discover skills in upstream's priority-directory order, with recursive
-	// fallback only when the priority searches find nothing.
+	// Discover skills in upstream's priority-directory order. Explicit skill
+	// selection retries with full-depth discovery when a requested name is absent.
 	skillDirs := discoverSkillDirs(root)
 	if missingRequestedSkill(skillDirs, opts.skills) {
 		skillDirs = discoverSkillDirsWithFullDepth(root, true)
