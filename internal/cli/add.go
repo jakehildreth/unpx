@@ -473,7 +473,7 @@ var fallbackSkipDirs = map[string]bool{
 }
 
 // discoverSkillDirs searches upstream's priority directories before falling
-// back to a recursive walk. Paths, not frontmatter names, are deduplicated.
+// back to a recursive walk. Paths and frontmatter names are deduplicated.
 func discoverSkillDirs(root string) []string {
 	return discoverSkillDirsWithFullDepth(root, false)
 }
@@ -493,12 +493,19 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 
 	var dirs []string
 	seen := make(map[string]bool)
+	seenNames := make(map[string]bool)
 	appendDirs := func(foundDirs []string) {
 		for _, found := range foundDirs {
-			if !seen[found] {
-				seen[found] = true
-				dirs = append(dirs, found)
+			if seen[found] {
+				continue
 			}
+			seen[found] = true
+			name := skillDisplayName(found)
+			if seenNames[name] {
+				continue
+			}
+			seenNames[name] = true
+			dirs = append(dirs, found)
 		}
 	}
 

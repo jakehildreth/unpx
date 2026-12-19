@@ -79,6 +79,51 @@ func TestAddMultiSkillSelectFlag(t *testing.T) {
 	}
 }
 
+// TestAddDuplicateSkillNameUsesFirstDiscoveryCopy verifies explicit selection
+// and install-all consume the same first-name-wins discovery result.
+func TestAddDuplicateSkillNameUsesFirstDiscoveryCopy(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		args []string
+	}{
+		{name: "explicit selection", args: []string{"-s", "shared"}},
+		{name: "install all"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			src := t.TempDir()
+			writeDiscoverySkill(t, src, "skills/priority", "shared")
+			writeDiscoverySkill(t, src, ".agents/skills/agent", "shared")
+			if err := os.WriteFile(filepath.Join(src, "skills", "priority", "marker.txt"), []byte("priority"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(src, ".agents", "skills", "agent", "marker.txt"), []byte("agent"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
+			chdir(t, t.TempDir())
+
+			args := []string{"add", "-g", "-y", "-a", "claude-code"}
+			args = append(args, tt.args...)
+			args = append(args, src)
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			marker, err := os.ReadFile(filepath.Join(home, ".agents", "skills", "shared", "marker.txt"))
+			if err != nil {
+				t.Fatalf("read installed marker: %v", err)
+			}
+			if string(marker) != "priority" {
+				t.Fatalf("installed physical copy = %q, want priority", marker)
+			}
+		})
+	}
+}
+
 // TestAddMultiSkillUnknownSelect verifies -s with a missing name errors.
 func TestAddMultiSkillUnknownSelect(t *testing.T) {
 	src := setupMultiSkillSource(t)

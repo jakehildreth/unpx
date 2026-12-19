@@ -63,6 +63,25 @@ func TestDiscoverSkillDirs(t *testing.T) {
 			},
 		},
 		{
+			name: "duplicate names use first priority copy",
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, "root-skill", "shared")
+				writeDiscoverySkill(t, root, "skills/standard-skill", "shared")
+				writeDiscoverySkill(t, root, "skills/unique-skill", "unique")
+				writeDiscoverySkill(t, root, ".agents/skills/agent-skill", "shared")
+			},
+			want: []string{"root-skill", "skills/unique-skill"},
+		},
+		{
+			name: "fallback duplicate names are deterministic",
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, "z-last/shared", "shared")
+				writeDiscoverySkill(t, root, "a-first/shared", "shared")
+				writeDiscoverySkill(t, root, "middle/unique", "unique")
+			},
+			want: []string{"a-first/shared", "middle/unique"},
+		},
+		{
 			name: "root skill short circuits priority search",
 			setup: func(t *testing.T, root string) {
 				writeDiscoverySkill(t, root, ".", "root")
