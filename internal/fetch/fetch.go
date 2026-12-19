@@ -46,6 +46,9 @@ type Options struct {
 	DownloadMaxBytes int64
 	ExtractMaxBytes  int64
 	ExtractMaxFiles  int
+	// ConfirmExtraction approves an archive that exceeds configured limits.
+	// A nil function rejects an over-limit archive for noninteractive execution.
+	ConfirmExtraction func(message string, initial bool) (bool, error)
 }
 
 const (
@@ -115,7 +118,7 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
 	}
 
-	ok, err := checkArchiveLimits(downloadedFile, limits)
+	extractLimits, ok, err := archiveExtractionLimits(downloadedFile, opts, limits)
 	if err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, fmt.Errorf("measure downloaded archive: %w", err)
@@ -130,7 +133,7 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
-	if _, err := tryExtractArchive(downloadedFile, extractDir, limits); err != nil {
+	if _, err := tryExtractArchive(downloadedFile, extractDir, extractLimits); err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
@@ -369,12 +372,29 @@ func zeroTarHeader(header []byte) bool {
 	return true
 }
 
-func checkArchiveLimits(filePath string, lim limits) (bool, error) {
+func archiveExtractionLimits(filePath string, opts Options, lim limits) (limits, bool, error) {
 	measurement, ok, err := measureArchive(filePath)
 	if err != nil || !ok {
-		return ok, err
+		return lim, ok, err
 	}
-	return true, measurement.checkLimits(lim)
+	limitErr := measurement.checkLimits(lim)
+	if limitErr == nil {
+		return lim, true, nil
+	}
+	if opts.ConfirmExtraction == nil {
+		return lim, true, limitErr
+	}
+	message := fmt.Sprintf("Archive contains %d entries and %d uncompressed bytes. Extract within these measured limits?", measurement.entries, measurement.bytes)
+	approved, err := opts.ConfirmExtraction(message, false)
+	if err != nil {
+		return lim, true, fmt.Errorf("confirm archive extraction: %w", err)
+	}
+	if !approved {
+		return lim, true, errors.New("archive extraction cancelled")
+	}
+	lim.extractMaxFiles = int(measurement.entries)
+	lim.extractMaxBytes = measurement.bytes
+	return lim, true, nil
 }
 
 func measureArchive(filePath string) (archiveMeasurement, bool, error) {

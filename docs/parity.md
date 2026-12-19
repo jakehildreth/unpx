@@ -34,6 +34,11 @@ Upstream reference: `gen/upstream/` at the commit in `gen/upstream/PIN`.
 
 Behavior notes:
 
+- **Large archives:** archives are measured before extraction. An interactive
+  user whose archive exceeds configured limits sees its entry count and
+  uncompressed size and must explicitly approve extraction; the default is
+  cancellation. Approval extracts within exactly those measured bounds.
+  Noninteractive execution rejects the archive, including with `-y`.
 - **Discovery:** source-root, standard skill, and agent project directories
   use upstream's priority order and container depths. Recursive fallback runs
   when priority searches find no skills or explicit `-s` selection needs
