@@ -34,6 +34,10 @@ Upstream reference: `gen/upstream/` at the commit in `gen/upstream/PIN`.
 
 Behavior notes:
 
+- **Discovery:** source-root, standard skill, and agent project directories
+  use upstream's priority order and container depths. Recursive fallback runs
+  only when priority searches find no skills; hidden agent directories remain
+  searchable.
 - **Same-name overwrite:** upstream checks `isSkillInstalled` per agent and
   shows an "overwrites:" line in the summary, then proceeds (add.ts @
   57217cf, overwrite summary flow). unpx matches: a lock-owned path passes
