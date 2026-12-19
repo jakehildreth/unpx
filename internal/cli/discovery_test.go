@@ -1,9 +1,11 @@
 package cli
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -53,6 +55,30 @@ func TestDiscoverSkillDirsPriorityOrderAndContainerDepth(t *testing.T) {
 	}
 }
 
+func TestAddExplicitSkillRetriesFullDepth(t *testing.T) {
+	root := t.TempDir()
+	writeDiscoverySkill(t, root, "skills/shallow", "shallow")
+	writeDiscoverySkill(t, root, "nested/deeper/deep", "deep")
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
+	chdir(t, t.TempDir())
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"add", "-g", "-y", "-a", "claude-code", "-s", "deep", root}, &out, &errOut)
+	if code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, ".agents", "skills", "deep", "SKILL.md")); err != nil {
+		t.Fatalf("deep skill not installed: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".agents", "skills", "shallow")); !os.IsNotExist(err) {
+		t.Fatalf("shallow skill should not be installed (err = %v)", err)
+	}
+}
+
 func TestDiscoverSkillDirsRootSkillShortCircuitsPrioritySearch(t *testing.T) {
 	root := t.TempDir()
 	writeDiscoverySkill(t, root, ".", "root")
@@ -62,6 +88,50 @@ func TestDiscoverSkillDirsRootSkillShortCircuitsPrioritySearch(t *testing.T) {
 	want := []string{"."}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("discoverSkillDirs() = %v, want %v", got, want)
+	}
+}
+
+func TestAddRejectsOutOfRootPrioritySymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	writeDiscoverySkill(t, outside, "external", "external")
+	if err := os.Symlink(outside, filepath.Join(root, "skills")); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
+	chdir(t, t.TempDir())
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"add", "-g", "-y", "-a", "claude-code", root}, &out, &errOut)
+	if code != ExitError {
+		t.Fatalf("exit = %d, want %d; stderr = %q", code, ExitError, errOut.String())
+	}
+	if !strings.Contains(errOut.String(), "no SKILL.md found") {
+		t.Fatalf("stderr = %q, want no-skill error", errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(home, ".agents", "skills", "external")); !os.IsNotExist(err) {
+		t.Fatalf("external skill should not be installed (err = %v)", err)
+	}
+}
+
+func TestDiscoverSkillDirsRejectsOutOfRootSkillFile(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	writeDiscoverySkill(t, outside, ".", "external")
+	linkedDir := filepath.Join(root, "skills", "linked")
+	if err := os.MkdirAll(linkedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(outside, "SKILL.md"), filepath.Join(linkedDir, "SKILL.md")); err != nil {
+		t.Skipf("file symlinks unavailable: %v", err)
+	}
+
+	if got := discoverSkillDirs(root); len(got) != 0 {
+		t.Fatalf("discoverSkillDirs() = %v, want no out-of-root skills", got)
 	}
 }
 
