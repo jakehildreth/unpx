@@ -81,6 +81,127 @@ func tarGz(t *testing.T, top string, files map[string]string) []byte {
 	return buf.Bytes()
 }
 
+func tarArchive(t *testing.T, top string, files map[string]string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	for name, content := range files {
+		if err := tw.WriteHeader(&tar.Header{Name: top + "/" + name, Mode: 0o644, Size: int64(len(content))}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := tw.Write([]byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := tw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func servePayload(t *testing.T, payload []byte) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestDownloadMeasuresArchivesBeforeExtraction(t *testing.T) {
+	files := map[string]string{"SKILL.md": skillMD, "second.txt": "second"}
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "zip", payload: zipArchive(t, "repo-main", files)},
+		{name: "tar", payload: tarArchive(t, "repo-main", files)},
+		{name: "tar.gz", payload: tarGz(t, "repo-main", files)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tempRoot := t.TempDir()
+			t.Setenv("TMPDIR", tempRoot)
+			srv := servePayload(t, tt.payload)
+
+			_, err := Download(srv.URL, Options{ExtractMaxFiles: 1})
+			if err == nil {
+				t.Fatal("over-entry archive must be rejected")
+			}
+			for _, want := range []string{"2 entries", "uncompressed bytes", "configured entry limit 1", "interactive confirmation required"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("error %q does not contain %q", err, want)
+				}
+			}
+			if strings.Contains(err.Error(), "neither a SKILL.md nor a supported archive") {
+				t.Errorf("recognized archive returned generic error: %v", err)
+			}
+			entries, readErr := os.ReadDir(tempRoot)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if len(entries) != 0 {
+				t.Errorf("rejected measurement left files behind: %v", entries)
+			}
+		})
+	}
+}
+
+func TestDownloadOverByteMeasurementError(t *testing.T) {
+	srv := servePayload(t, zipArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD}))
+
+	_, err := Download(srv.URL, Options{ExtractMaxBytes: 4})
+	if err == nil {
+		t.Fatal("over-byte archive must be rejected")
+	}
+	for _, want := range []string{"1 entry", "67 uncompressed bytes", "configured uncompressed size limit 4 bytes", "interactive confirmation required"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q does not contain %q", err, want)
+		}
+	}
+}
+
+func TestDownloadCorruptArchivesRetainFailureCause(t *testing.T) {
+	validZip := zipArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	validTar := tarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	validTarGz := tarGz(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	corruptTarGz := append([]byte(nil), validTarGz...)
+	corruptTarGz[2] = 0
+	tests := []struct {
+		name    string
+		payload []byte
+	}{
+		{name: "zip", payload: validZip[:len(validZip)-20]},
+		{name: "tar", payload: validTar[:len(validTar)-100]},
+		{name: "tar.gz", payload: corruptTarGz},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := servePayload(t, tt.payload)
+			_, err := Download(srv.URL, Options{})
+			if err == nil {
+				t.Fatal("corrupt archive must be rejected")
+			}
+			if strings.Contains(err.Error(), "neither a SKILL.md nor a supported archive") {
+				t.Errorf("corrupt archive returned generic error: %v", err)
+			}
+		})
+	}
+}
+
+func TestDownloadExtractLimitEnvironmentOverride(t *testing.T) {
+	t.Setenv("SKILLS_EXTRACT_MAX_FILES", "1")
+	srv := servePayload(t, zipArchive(t, "repo-main", map[string]string{
+		"SKILL.md":   skillMD,
+		"second.txt": "second",
+	}))
+
+	_, err := Download(srv.URL, Options{ExtractMaxFiles: 10})
+	if err == nil || !strings.Contains(err.Error(), "configured entry limit 1") {
+		t.Fatalf("environment override was not applied: %v", err)
+	}
+}
+
 // TestDownloadSkillMD verifies a raw SKILL.md download lands as kind skill-md.
 func TestDownloadSkillMD(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {

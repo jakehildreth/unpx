@@ -114,12 +114,7 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
 	}
 
-	extractDir := filepath.Join(tempDir, "extract")
-	if err := os.MkdirAll(extractDir, 0o755); err != nil {
-		_ = os.RemoveAll(tempDir)
-		return nil, err
-	}
-	ok, err := tryExtractArchive(downloadedFile, extractDir, limits)
+	measurement, ok, err := measureArchive(downloadedFile)
 	if err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
@@ -127,6 +122,20 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 	if !ok {
 		_ = os.RemoveAll(tempDir)
 		return nil, errors.New("download is neither a SKILL.md nor a supported archive")
+	}
+	if err := measurement.checkLimits(limits); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return nil, err
+	}
+
+	extractDir := filepath.Join(tempDir, "extract")
+	if err := os.MkdirAll(extractDir, 0o755); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return nil, err
+	}
+	if _, err := tryExtractArchive(downloadedFile, extractDir, limits); err != nil {
+		_ = os.RemoveAll(tempDir)
+		return nil, err
 	}
 	rootDir := singleTopLevelDir(extractDir)
 	if rootDir == "" {
@@ -282,6 +291,110 @@ func isPathSafe(base, target string) bool {
 		return false
 	}
 	return tg == b || strings.HasPrefix(tg, b+string(filepath.Separator))
+}
+
+type archiveMeasurement struct {
+	entries int64
+	bytes   int64
+}
+
+func (m archiveMeasurement) checkLimits(lim limits) error {
+	entryWord := "entries"
+	if m.entries == 1 {
+		entryWord = "entry"
+	}
+	if m.entries > int64(lim.extractMaxFiles) {
+		return fmt.Errorf("archive measurement: %d %s, %d uncompressed bytes; exceeds configured entry limit %d; interactive confirmation required", m.entries, entryWord, m.bytes, lim.extractMaxFiles)
+	}
+	if m.bytes > lim.extractMaxBytes {
+		return fmt.Errorf("archive measurement: %d %s, %d uncompressed bytes; exceeds configured uncompressed size limit %d bytes; interactive confirmation required", m.entries, entryWord, m.bytes, lim.extractMaxBytes)
+	}
+	return nil
+}
+
+func measureArchive(filePath string) (archiveMeasurement, bool, error) {
+	header := make([]byte, 512)
+	f, err := os.Open(filePath)
+	if err != nil {
+		return archiveMeasurement{}, false, err
+	}
+	n, _ := f.Read(header)
+	_ = f.Close()
+	header = header[:n]
+
+	isZip := n >= 2 && header[0] == 0x50 && header[1] == 0x4b
+	isGzip := n >= 2 && header[0] == 0x1f && header[1] == 0x8b
+	isTar := n >= 262 && string(header[257:262]) == "ustar"
+	switch {
+	case isZip:
+		measurement, err := measureZip(filePath)
+		return measurement, true, err
+	case isGzip, isTar:
+		measurement, err := measureTar(filePath)
+		return measurement, true, err
+	default:
+		return archiveMeasurement{}, false, nil
+	}
+}
+
+func measureZip(filePath string) (archiveMeasurement, error) {
+	r, err := zip.OpenReader(filePath)
+	if err != nil {
+		return archiveMeasurement{}, err
+	}
+	defer func() { _ = r.Close() }()
+	var measurement archiveMeasurement
+	for _, f := range r.File {
+		safe := validateArchivePath(f.Name)
+		if safe == "" && !strings.HasSuffix(f.Name, "/") {
+			return archiveMeasurement{}, fmt.Errorf("archive entry %q is an unsafe path", f.Name)
+		}
+		measurement.entries++
+		measurement.bytes += int64(f.UncompressedSize64)
+	}
+	return measurement, nil
+}
+
+func measureTar(filePath string) (archiveMeasurement, error) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		return archiveMeasurement{}, err
+	}
+	defer func() { _ = f.Close() }()
+
+	var r io.Reader = f
+	var magic [2]byte
+	if _, err := io.ReadFull(f, magic[:]); err == nil && magic[0] == 0x1f && magic[1] == 0x8b {
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return archiveMeasurement{}, err
+		}
+		gz, err := gzip.NewReader(f)
+		if err != nil {
+			return archiveMeasurement{}, err
+		}
+		defer func() { _ = gz.Close() }()
+		r = gz
+	} else if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return archiveMeasurement{}, err
+	}
+
+	tr := tar.NewReader(r)
+	var measurement archiveMeasurement
+	for {
+		hdr, err := tr.Next()
+		if errors.Is(err, io.EOF) {
+			return measurement, nil
+		}
+		if err != nil {
+			return archiveMeasurement{}, err
+		}
+		safe := validateArchivePath(hdr.Name)
+		if safe == "" && hdr.Typeflag != tar.TypeDir {
+			return archiveMeasurement{}, fmt.Errorf("archive entry %q is an unsafe path", hdr.Name)
+		}
+		measurement.entries++
+		measurement.bytes += hdr.Size
+	}
 }
 
 type extractState struct {
@@ -444,13 +557,7 @@ func tryExtractArchive(filePath, extractDir string, lim limits) (bool, error) {
 	if extractErr == nil {
 		return true, nil
 	}
-	// Not an archive, or a rejected one. Reset the extract dir.
-	_ = os.RemoveAll(extractDir)
-	_ = os.MkdirAll(extractDir, 0o755)
-	if strings.Contains(extractErr.Error(), "unsafe path") || strings.Contains(extractErr.Error(), "escapes") {
-		return false, extractErr // rejected archive: refuse, don't fall through
-	}
-	return false, nil
+	return false, extractErr
 }
 
 // singleTopLevelDir returns the single visible top-level directory in dir, or
