@@ -334,7 +334,10 @@ func detectArchive(filePath string) (archiveForm, error) {
 	if n >= 2 && header[0] == 0x1f && header[1] == 0x8b {
 		return archiveTarGzip, nil
 	}
-	if n == 512 && (string(header[257:262]) == "ustar" || validV7TarHeader(header) || zeroTarHeader(header)) {
+	if n >= 262 && string(header[257:262]) == "ustar" {
+		return archiveTar, nil
+	}
+	if n == 512 && (validV7TarHeader(header) || zeroTarHeader(header)) {
 		return archiveTar, nil
 	}
 	return archiveUnknown, nil

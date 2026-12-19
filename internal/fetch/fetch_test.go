@@ -204,6 +204,25 @@ func TestDownloadOverByteMeasurementError(t *testing.T) {
 	}
 }
 
+func TestDownloadTruncatedUSTARHeader(t *testing.T) {
+	payload := tarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	for _, size := range []int{262, 384, 511} {
+		t.Run(fmt.Sprintf("%d bytes", size), func(t *testing.T) {
+			srv := servePayload(t, payload[:size])
+			_, err := Download(srv.URL, Options{})
+			if err == nil {
+				t.Fatal("truncated USTAR header must be rejected")
+			}
+			if !strings.Contains(err.Error(), "unexpected EOF") {
+				t.Errorf("error should preserve truncation cause, got: %v", err)
+			}
+			if strings.Contains(err.Error(), "neither a SKILL.md nor a supported archive") {
+				t.Errorf("truncated USTAR returned generic error: %v", err)
+			}
+		})
+	}
+}
+
 func TestDownloadCorruptArchivesRetainFailureCause(t *testing.T) {
 	validZip := zipArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD})
 	validTar := tarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD})
