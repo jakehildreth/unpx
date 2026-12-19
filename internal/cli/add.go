@@ -383,9 +383,12 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 		}
 	}
 
-	// Discover skills in the source (upstream discoverSkills): every dir
-	// with a SKILL.md, at any depth (skills/<name>/, nested groups, …).
+	// Discover skills in upstream's priority-directory order. Explicit skill
+	// selection retries with full-depth discovery when a requested name is absent.
 	skillDirs := discoverSkillDirs(root)
+	if missingRequestedSkill(skillDirs, opts.skills) {
+		skillDirs = discoverSkillDirsWithFullDepth(root, true)
+	}
 	if len(skillDirs) == 0 {
 		return fmt.Errorf("no SKILL.md found in source")
 	}
@@ -453,28 +456,252 @@ func runAddFlow(opts *addOptions, out io.Writer, _ io.Writer) error {
 	return nil
 }
 
-// discoverSkillDirs returns every directory under root holding a SKILL.md,
-// at any depth, sorted for deterministic output (upstream discoverSkills
-// with full-depth search).
+var standardSkillDirs = []string{"skills", "skills/.curated", "skills/.experimental", "skills/.system"}
+
+var containerSkipDirs = map[string]bool{
+	"node_modules": true,
+	".git":         true,
+	"__pycache__":  true,
+}
+
+var fallbackSkipDirs = map[string]bool{
+	"node_modules": true,
+	".git":         true,
+	"__pycache__":  true,
+	"dist":         true,
+	"build":        true,
+}
+
+// discoverSkillDirs searches upstream's priority directories before falling
+// back to a recursive walk. Paths, not frontmatter names, are deduplicated.
 func discoverSkillDirs(root string) []string {
-	var dirs []string
-	_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil // skip unreadable subtrees
-		}
-		if d.IsDir() {
-			if strings.HasPrefix(d.Name(), ".") && path != root {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if d.Name() == "SKILL.md" {
-			dirs = append(dirs, filepath.Dir(path))
-		}
+	return discoverSkillDirsWithFullDepth(root, false)
+}
+
+// discoverSkillDirsWithFullDepth optionally retains priority results and runs
+// the recursive fallback, matching upstream's explicit-selection retry.
+func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
+	realRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
 		return nil
-	})
+	}
+	realRoot, err = filepath.Abs(realRoot)
+	if err != nil {
+		return nil
+	}
+	root = realRoot
+
+	var dirs []string
+	seen := make(map[string]bool)
+	appendDirs := func(foundDirs []string) {
+		for _, found := range foundDirs {
+			if !seen[found] {
+				seen[found] = true
+				dirs = append(dirs, found)
+			}
+		}
+	}
+
+	if hasSkillMDWithinRoot(root, realRoot) {
+		appendDirs([]string{root})
+		if !fullDepth {
+			return dirs
+		}
+	}
+
+	priorityDirs := []string{root}
+	searchDirs := append([]string{}, standardSkillDirs...)
+	searchDirs = append(searchDirs, agentProjectSkillDirs()...)
+	for _, dir := range searchDirs {
+		candidate, ok := resolveRealCase(root, dir, realRoot)
+		if ok {
+			priorityDirs = append(priorityDirs, candidate)
+		}
+	}
+
+	searchPathIsContainer := filepath.Base(filepath.Clean(root)) == "skills"
+	if info, err := os.Stat(filepath.Join(root, "skills")); err == nil && info.IsDir() {
+		searchPathIsContainer = false
+	}
+
+	for i, dir := range priorityDirs {
+		maxDepth := 1
+		if i > 0 || searchPathIsContainer {
+			maxDepth = 3
+		}
+		appendDirs(collectSkillDirs(dir, maxDepth, 1, realRoot))
+	}
+	if len(dirs) == 0 || fullDepth {
+		appendDirs(findFallbackSkillDirs(root, 0, realRoot))
+	}
+	return dirs
+}
+
+// missingRequestedSkill reports whether explicit selection needs upstream's
+// full-depth discovery retry. An empty request never triggers a retry.
+func missingRequestedSkill(dirs, requested []string) bool {
+	if len(requested) == 0 {
+		return false
+	}
+	found := make(map[string]bool, len(dirs))
+	for _, dir := range dirs {
+		found[skillDisplayName(dir)] = true
+	}
+	for _, name := range requested {
+		if !found[name] {
+			return true
+		}
+	}
+	return false
+}
+
+// agentProjectSkillDirs returns upstream's sorted, unique agent directory
+// list, including legacy directories retained by the generated agent table.
+func agentProjectSkillDirs() []string {
+	unique := make(map[string]bool)
+	for _, agent := range agents.Table {
+		unique[agent.SkillsDir] = true
+	}
+	for _, dir := range agents.LegacyProjectSkillDirs {
+		unique[dir] = true
+	}
+	delete(unique, "skills")
+
+	dirs := make([]string, 0, len(unique))
+	for dir := range unique {
+		dirs = append(dirs, dir)
+	}
 	sort.Strings(dirs)
 	return dirs
+}
+
+// resolveRealCase resolves each relative path segment to its on-disk casing.
+// Every segment is contained before the next directory is read.
+func resolveRealCase(root, relPath, realRoot string) (string, bool) {
+	current := root
+	for _, segment := range strings.Split(filepath.ToSlash(relPath), "/") {
+		if segment == "" || segment == "." {
+			continue
+		}
+		entries, err := os.ReadDir(current)
+		if err != nil {
+			return "", false
+		}
+
+		var match os.DirEntry
+		for _, entry := range entries {
+			if entry.Name() == segment && (entry.IsDir() || entry.Type()&os.ModeSymlink != 0) {
+				match = entry
+				break
+			}
+		}
+		if match == nil {
+			for _, entry := range entries {
+				if strings.EqualFold(entry.Name(), segment) && (entry.IsDir() || entry.Type()&os.ModeSymlink != 0) {
+					match = entry
+					break
+				}
+			}
+		}
+		if match == nil {
+			return "", false
+		}
+
+		next := filepath.Join(current, match.Name())
+		realNext, ok := realPathWithinRoot(realRoot, next)
+		if !ok {
+			return "", false
+		}
+		if info, err := os.Stat(realNext); err != nil || !info.IsDir() {
+			return "", false
+		}
+		current = next
+	}
+	return current, true
+}
+
+// collectSkillDirs walks a priority container to maxDepth. A directory with
+// SKILL.md is a leaf; skipped containers are not descended into.
+func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+
+	var dirs []string
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		child := filepath.Join(dir, entry.Name())
+		if hasSkillMD(child) {
+			if hasSkillMDWithinRoot(child, realRoot) {
+				dirs = append(dirs, child)
+			}
+			continue
+		}
+		if depth >= maxDepth || containerSkipDirs[entry.Name()] {
+			continue
+		}
+		dirs = append(dirs, collectSkillDirs(child, maxDepth, depth+1, realRoot)...)
+	}
+	return dirs
+}
+
+// findFallbackSkillDirs reproduces upstream's depth-five recursive fallback.
+func findFallbackSkillDirs(dir string, depth int, realRoot string) []string {
+	if depth > 5 {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+
+	var dirs []string
+	if hasSkillMDWithinRoot(dir, realRoot) {
+		dirs = append(dirs, dir)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() || fallbackSkipDirs[entry.Name()] {
+			continue
+		}
+		dirs = append(dirs, findFallbackSkillDirs(filepath.Join(dir, entry.Name()), depth+1, realRoot)...)
+	}
+	return dirs
+}
+
+// realPathWithinRoot resolves path and rejects targets outside realRoot.
+func realPathWithinRoot(realRoot, path string) (string, bool) {
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", false
+	}
+	realPath, err = filepath.Abs(realPath)
+	if err != nil {
+		return "", false
+	}
+	rel, err := filepath.Rel(realRoot, realPath)
+	if err != nil || filepath.IsAbs(rel) || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", false
+	}
+	return realPath, true
+}
+
+// hasSkillMD detects a skill leaf independently of path containment.
+func hasSkillMD(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, "SKILL.md"))
+	return err == nil && !info.IsDir()
+}
+
+// hasSkillMDWithinRoot checks the resolved SKILL.md before any later parse.
+func hasSkillMDWithinRoot(dir, realRoot string) bool {
+	realSkillMD, ok := realPathWithinRoot(realRoot, filepath.Join(dir, "SKILL.md"))
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(realSkillMD)
+	return err == nil && !info.IsDir()
 }
 
 // skillDisplayName returns the picker/lock name for a skill dir: the
