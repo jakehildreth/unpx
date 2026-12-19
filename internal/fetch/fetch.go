@@ -346,14 +346,15 @@ func validV7TarHeader(header []byte) bool {
 	if err != nil {
 		return false
 	}
-	var computed int64
+	var unsigned, signed int64
 	for i, b := range header {
 		if i >= 148 && i < 156 {
 			b = ' '
 		}
-		computed += int64(b)
+		unsigned += int64(b)
+		signed += int64(int8(b))
 	}
-	return stored == computed
+	return stored == unsigned || stored == signed
 }
 
 func zeroTarHeader(header []byte) bool {

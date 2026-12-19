@@ -94,19 +94,26 @@ func tarArchive(t *testing.T, top string, files map[string]string) []byte {
 	return buf.Bytes()
 }
 
-func v7TarArchive(t *testing.T, top string, files map[string]string) []byte {
+func v7TarArchive(t *testing.T, top string, files map[string]string, signed bool) []byte {
 	t.Helper()
 	payload := tarArchive(t, top, files)
 	header := payload[:512]
 	for i := 257; i < 263; i++ {
 		header[i] = 0
 	}
+	if signed {
+		header[265] = 0x80
+	}
 	for i := 148; i < 156; i++ {
 		header[i] = ' '
 	}
 	checksum := 0
 	for _, b := range header {
-		checksum += int(b)
+		if signed {
+			checksum += int(int8(b))
+		} else {
+			checksum += int(b)
+		}
 	}
 	copy(header[148:156], fmt.Sprintf("%06o\x00 ", checksum))
 	return payload
@@ -161,15 +168,25 @@ func TestDownloadMeasuresArchivesBeforeExtraction(t *testing.T) {
 }
 
 func TestDownloadV7Tar(t *testing.T) {
-	srv := servePayload(t, v7TarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD}))
+	for _, tt := range []struct {
+		name   string
+		signed bool
+	}{
+		{name: "unsigned checksum"},
+		{name: "signed checksum with high-bit header content", signed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := servePayload(t, v7TarArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD}, tt.signed))
 
-	got, err := Download(srv.URL, Options{})
-	if err != nil {
-		t.Fatalf("Download V7 tar: %v", err)
-	}
-	defer func() { _ = os.RemoveAll(got.TempDir) }()
-	if _, err := os.Stat(filepath.Join(got.RootDir, "SKILL.md")); err != nil {
-		t.Errorf("SKILL.md missing from V7 tar: %v", err)
+			got, err := Download(srv.URL, Options{})
+			if err != nil {
+				t.Fatalf("Download V7 tar: %v", err)
+			}
+			defer func() { _ = os.RemoveAll(got.TempDir) }()
+			if _, err := os.Stat(filepath.Join(got.RootDir, "SKILL.md")); err != nil {
+				t.Errorf("SKILL.md missing from V7 tar: %v", err)
+			}
+		})
 	}
 }
 
