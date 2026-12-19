@@ -21,6 +21,18 @@ func writeDiscoverySkill(t *testing.T, root, dir, name string) {
 	}
 }
 
+func writeNamelessDiscoverySkill(t *testing.T, root, dir string) {
+	t.Helper()
+	skillDir := filepath.Join(root, filepath.FromSlash(dir))
+	if err := os.MkdirAll(skillDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\ndescription: discovery test\n---\n"
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func relativeSkillDirs(t *testing.T, root string, dirs []string) []string {
 	t.Helper()
 	root, err := filepath.EvalSymlinks(root)
@@ -80,6 +92,14 @@ func TestDiscoverSkillDirs(t *testing.T) {
 				writeDiscoverySkill(t, root, "middle/unique", "unique")
 			},
 			want: []string{"a-first/shared", "middle/unique"},
+		},
+		{
+			name: "fallback keeps nameless skills with shared basenames",
+			setup: func(t *testing.T, root string) {
+				writeNamelessDiscoverySkill(t, root, "a/shared")
+				writeNamelessDiscoverySkill(t, root, "b/shared")
+			},
+			want: []string{"a/shared", "b/shared"},
 		},
 		{
 			name: "root skill short circuits priority search",

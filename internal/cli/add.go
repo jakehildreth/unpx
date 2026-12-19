@@ -500,11 +500,13 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 				continue
 			}
 			seen[found] = true
-			name := skillDisplayName(found)
-			if seenNames[name] {
-				continue
+			name := skillFrontmatterName(found)
+			if name != "" {
+				if seenNames[name] {
+					continue
+				}
+				seenNames[name] = true
 			}
-			seenNames[name] = true
 			dirs = append(dirs, found)
 		}
 	}
@@ -711,14 +713,20 @@ func hasSkillMDWithinRoot(dir, realRoot string) bool {
 	return err == nil && !info.IsDir()
 }
 
+// skillFrontmatterName returns the parsed frontmatter name, if present.
+func skillFrontmatterName(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+	if err != nil {
+		return ""
+	}
+	name, _ := parseFrontmatterName(string(data))
+	return name
+}
+
 // skillDisplayName returns the picker/lock name for a skill dir: the
 // frontmatter name, else the directory base name.
 func skillDisplayName(dir string) string {
-	data, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
-	if err != nil {
-		return filepath.Base(dir)
-	}
-	if name, _ := parseFrontmatterName(string(data)); name != "" {
+	if name := skillFrontmatterName(dir); name != "" {
 		return name
 	}
 	return filepath.Base(dir)
