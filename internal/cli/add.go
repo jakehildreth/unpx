@@ -489,6 +489,7 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 	if err != nil {
 		return nil
 	}
+	root = realRoot
 
 	var dirs []string
 	seen := make(map[string]bool)
@@ -592,8 +593,10 @@ func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string
 			continue
 		}
 		child := filepath.Join(dir, entry.Name())
-		if hasSkillMDWithinRoot(child, realRoot) {
-			dirs = append(dirs, child)
+		if hasSkillMD(child) {
+			if hasSkillMDWithinRoot(child, realRoot) {
+				dirs = append(dirs, child)
+			}
 			continue
 		}
 		if depth >= maxDepth || containerSkipDirs[entry.Name()] {
@@ -642,6 +645,12 @@ func realPathWithinRoot(realRoot, path string) (string, bool) {
 		return "", false
 	}
 	return realPath, true
+}
+
+// hasSkillMD detects a skill leaf independently of path containment.
+func hasSkillMD(dir string) bool {
+	info, err := os.Stat(filepath.Join(dir, "SKILL.md"))
+	return err == nil && !info.IsDir()
 }
 
 // hasSkillMDWithinRoot checks the resolved SKILL.md before any later parse.

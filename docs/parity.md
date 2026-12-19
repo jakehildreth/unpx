@@ -37,8 +37,9 @@ Behavior notes:
 - **Discovery:** source-root, standard skill, and agent project directories
   use upstream's priority order and container depths. Recursive fallback runs
   when priority searches find no skills or explicit `-s` selection needs
-  full-depth retry; hidden agent directories remain searchable. Priority
-  directories and SKILL.md files must resolve inside the real source root.
+  full-depth retry; hidden agent directories remain searchable. Source roots
+  resolve before discovery and installation. Priority directories and SKILL.md
+  files must resolve inside the real source root; rejected skills remain leaves.
 - **Same-name overwrite:** upstream checks `isSkillInstalled` per agent and
   shows an "overwrites:" line in the summary, then proceeds (add.ts @
   57217cf, overwrite summary flow). unpx matches: a lock-owned path passes

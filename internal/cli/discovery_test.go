@@ -23,6 +23,10 @@ func writeDiscoverySkill(t *testing.T, root, dir, name string) {
 
 func relativeSkillDirs(t *testing.T, root string, dirs []string) []string {
 	t.Helper()
+	root, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
 	relative := make([]string, 0, len(dirs))
 	for _, dir := range dirs {
 		rel, err := filepath.Rel(root, dir)
@@ -79,6 +83,60 @@ func TestAddExplicitSkillRetriesFullDepth(t *testing.T) {
 	}
 }
 
+func TestAddSymlinkedLocalSource(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		copy     bool
+		wantMode string
+	}{
+		{name: "default link", wantMode: "link"},
+		{name: "copy", copy: true, wantMode: "copy"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			realRoot := t.TempDir()
+			writeDiscoverySkill(t, realRoot, ".", "pdf")
+			linkedRoot := filepath.Join(t.TempDir(), "linked-source")
+			if err := os.Symlink(realRoot, linkedRoot); err != nil {
+				t.Skipf("directory symlinks unavailable: %v", err)
+			}
+
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
+			chdir(t, t.TempDir())
+
+			args := []string{"add", "-g", "-y", "-a", "claude-code"}
+			if tt.copy {
+				args = append(args, "--copy")
+			}
+			args = append(args, linkedRoot)
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			if _, err := os.Stat(filepath.Join(home, ".agents", "skills", "pdf", "SKILL.md")); err != nil {
+				t.Fatalf("installed SKILL.md: %v", err)
+			}
+
+			lk, err := lockReadForTest(filepath.Join(home, "xdg", "unpx", ".unpx-lock.json"))
+			if err != nil {
+				t.Fatalf("read lock: %v", err)
+			}
+			entry, ok := lk.Skills["pdf"]
+			if !ok {
+				t.Fatal("lock entry for pdf not written")
+			}
+			if string(entry.Mode) != tt.wantMode {
+				t.Errorf("lock mode = %q, want %q", entry.Mode, tt.wantMode)
+			}
+			if entry.ComputedHash == "" {
+				t.Error("lock computedHash is empty")
+			}
+		})
+	}
+}
+
 func TestDiscoverSkillDirsRootSkillShortCircuitsPrioritySearch(t *testing.T) {
 	root := t.TempDir()
 	writeDiscoverySkill(t, root, ".", "root")
@@ -132,6 +190,26 @@ func TestDiscoverSkillDirsRejectsOutOfRootSkillFile(t *testing.T) {
 
 	if got := discoverSkillDirs(root); len(got) != 0 {
 		t.Fatalf("discoverSkillDirs() = %v, want no out-of-root skills", got)
+	}
+}
+
+func TestDiscoverSkillDirsBlockedSkillRemainsLeaf(t *testing.T) {
+	root := t.TempDir()
+	outside := t.TempDir()
+	writeDiscoverySkill(t, root, "skills/ok", "ok")
+	writeDiscoverySkill(t, root, "skills/blocked/nested", "nested")
+	writeDiscoverySkill(t, outside, ".", "external")
+	if err := os.Symlink(
+		filepath.Join(outside, "SKILL.md"),
+		filepath.Join(root, "skills", "blocked", "SKILL.md"),
+	); err != nil {
+		t.Skipf("file symlinks unavailable: %v", err)
+	}
+
+	got := relativeSkillDirs(t, root, discoverSkillDirs(root))
+	want := []string{"skills/ok"}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("discoverSkillDirs() = %v, want %v", got, want)
 	}
 }
 
