@@ -67,6 +67,15 @@ var helperDetects = map[string][]string{
 	"isPositAssistantInstalled": {"{home}/.positai"},
 }
 
+// specHelperDetects maps helpers whose arguments moved into AGENT_SPECS.
+var specHelperDetects = map[string][]string{
+	"isAstrBotInstalled":        {"{home}/.astrbot", "{cwd}/astrbot", "{cwd}/data/plugins"},
+	"isZCodeInstalled":          {"{home}/.zcode", "/Applications/ZCode.app"},
+	"isKimchiInstalled":         {"{home}/.config/kimchi"},
+	"isMiniMaxCodeInstalled":    {"{home}/.minimax", "/Applications/MiniMax Code.app"},
+	"isPositAssistantInstalled": {"{home}/.posit/assistant", "{home}/.positai"},
+}
+
 func tsString(s string) (string, bool) {
 	s = strings.TrimSpace(s)
 	if len(s) >= 2 {
@@ -83,6 +92,8 @@ var (
 	reJoinConfig    = regexp.MustCompile(`^join\(configHome, (['"].+['"])\)$`)
 	reJoinNamedHome = regexp.MustCompile(`^join\((\w+Home), (['"].+['"])\)$`)
 	reBareHome      = regexp.MustCompile(`^(codexHome|claudeHome|vibeHome|hermesHome|autohandHome|grokHome|sarvamHome|reasonixHome)$`)
+	reEnvHome       = regexp.MustCompile(`^envHome\('([^']+)', '([^']+)', home\)$`)
+	reJoinEnvHome   = regexp.MustCompile(`^join\(envHome\('([^']+)', '([^']+)', home\), (['"].+['"])\)$`)
 )
 
 func convertPath(expr string, cwdOK bool) *string {
@@ -102,6 +113,12 @@ func convertPath(expr string, cwdOK bool) *string {
 	if expr == "getOpenClawGlobalSkillsDir()" {
 		// Runtime pick: first existing of these, else the .openclaw default.
 		return new("{pickExisting:{home}/.openclaw/skills|{home}/.clawdbot/skills|{home}/.moltbot/skills}")
+	}
+	if expr == "getReasonixHome(home)" {
+		return new("{env:REASONIX_HOME|.reasonix}")
+	}
+	if m := reEnvHome.FindStringSubmatch(expr); m != nil {
+		return new("{env:" + m[1] + "|" + m[2] + "}")
 	}
 	if m := reBareHome.FindStringSubmatch(expr); m != nil {
 		return new("{" + m[1] + "}")
@@ -126,12 +143,29 @@ func convertPath(expr string, cwdOK bool) *string {
 	return new("UNPARSED:" + expr)
 }
 
+func convertSpecPath(expr string) *string {
+	expr = strings.TrimSpace(expr)
+	if lit, ok := tsString(expr); ok {
+		return new("{home}/" + lit)
+	}
+	if arrow := strings.Index(expr, "=>"); arrow >= 0 {
+		expr = strings.TrimSpace(expr[arrow+2:])
+	}
+	expr = strings.Replace(expr, "getOpenClawGlobalSkillsDir(home)", "getOpenClawGlobalSkillsDir()", 1)
+	if m := reJoinEnvHome.FindStringSubmatch(expr); m != nil {
+		lit, _ := tsString(m[3])
+		return new("{env:" + m[1] + "|" + m[2] + "}/" + lit)
+	}
+	return convertPath(expr, false)
+}
+
 type entry struct {
 	key          string
 	fields       map[string]string
 	bools        map[string]bool
 	detect       string
 	detectIsExpr bool
+	spec         bool
 }
 
 var reEntryStart = regexp.MustCompile(`^  ('?[\w-]+'?): \{$`)
@@ -164,16 +198,29 @@ func splitEntries(body string) [][2]string {
 var boolFields = []string{"showInUniversalList", "showInUniversalPrompt", "globalReadsCanonical", "createProjectSkillsDirByDefault"}
 
 var (
-	reDetectBlock = regexp.MustCompile(`(?s)detectInstalled:\s*async \((\w*)[^)]*\)[^=]*=>\s*\{(.*?)\n    \}`)
-	reDetectExpr  = regexp.MustCompile(`(?m)detectInstalled:\s*async \(\)\s*=>\s*(.+?),?$`)
+	reDetectBlock     = regexp.MustCompile(`(?s)detectInstalled:\s*async \((\w*)[^)]*\)[^=]*=>\s*\{(.*?)\n    \}`)
+	reDetectExpr      = regexp.MustCompile(`(?m)detectInstalled:\s*async \(\)\s*=>\s*(.+?),?$`)
+	reSpecDetectText  = regexp.MustCompile(`(?m)^\s+detect:\s*('[^']+'),?\s*$`)
+	reSpecDetectBlock = regexp.MustCompile(`(?s)detect:\s*\([^)]*\)\s*=>\s*\{(.*?)\n    \}`)
+	reSpecDetectExpr  = regexp.MustCompile(`(?ms)^\s+detect:\s*\([^)]*\)\s*=>\s*(.*?),?\n  \},?$`)
 )
 
 func parseEntry(key, text string) entry {
 	e := entry{key: key, fields: map[string]string{}, bools: map[string]bool{}}
-	for _, field := range []string{"name", "displayName", "skillsDir", "globalSkillsDir"} {
+	e.spec = !strings.Contains(text, "detectInstalled:")
+	fields := []string{"name", "displayName", "skillsDir", "globalSkillsDir"}
+	if e.spec {
+		e.fields["name"] = goStr(key)
+		fields = []string{"displayName", "skillsDir", "globalSkillsDir"}
+	}
+	for _, field := range fields {
 		re := regexp.MustCompile(`(?m)^\s+` + field + `: (.+?),?$`)
 		m := re.FindStringSubmatch(text)
 		if m == nil {
+			if e.spec && field == "globalSkillsDir" {
+				e.fields[field] = "undefined"
+				continue
+			}
 			fatal("entry %s: missing %s", key, field)
 		}
 		e.fields[field] = strings.TrimRight(strings.TrimSpace(m[1]), ",")
@@ -184,21 +231,37 @@ func parseEntry(key, text string) entry {
 			e.bools[field] = m[1] == "true"
 		}
 	}
-	if dm := reDetectBlock.FindStringSubmatch(text); dm != nil {
-		e.detect = dm[2]
+	if !e.spec {
+		if dm := reDetectBlock.FindStringSubmatch(text); dm != nil {
+			e.detect = dm[2]
+			return e
+		}
+		if dm := reDetectExpr.FindStringSubmatch(text); dm != nil {
+			e.detect = "return " + strings.TrimRight(strings.TrimSpace(dm[1]), ",")
+			e.detectIsExpr = true
+			return e
+		}
+		fatal("entry %s: missing detectInstalled", key)
+	}
+	if dm := reSpecDetectText.FindStringSubmatch(text); dm != nil {
+		e.detect = "return existsSync(join(home, " + dm[1] + "))"
 		return e
 	}
-	if dm := reDetectExpr.FindStringSubmatch(text); dm != nil {
-		e.detect = "return " + strings.TrimRight(strings.TrimSpace(dm[1]), ",")
+	if dm := reSpecDetectBlock.FindStringSubmatch(text); dm != nil {
+		e.detect = dm[1]
+		return e
+	}
+	if dm := reSpecDetectExpr.FindStringSubmatch(text); dm != nil {
+		e.detect = "return " + strings.TrimSpace(dm[1])
 		e.detectIsExpr = true
 		return e
 	}
-	fatal("entry %s: missing detectInstalled", key)
+	fatal("entry %s: missing detect", key)
 	return e
 }
 
 var (
-	reHelperCall  = regexp.MustCompile(`return\s+(is\w+Installed)\(\)`)
+	reHelperCall  = regexp.MustCompile(`return\s+(is\w+Installed)\([^)]*\)`)
 	rePkgDep      = regexp.MustCompile(`packageJsonHasDependency\(((?:[^()]|\([^()]*\))+), ('[^']+')\)`)
 	reExistsSync  = regexp.MustCompile(`existsSync\(((?:[^()]|\([^()]*\))*)\)`)
 	reReturnFalse = regexp.MustCompile(`return\s+false`)
@@ -218,6 +281,9 @@ func parseDetect(e entry) detectRule {
 	if m := reHelperCall.FindStringSubmatch(body); m != nil {
 		name := m[1]
 		paths, ok := helperDetects[name]
+		if e.spec {
+			paths, ok = specHelperDetects[name]
+		}
 		if !ok {
 			fatal("entry %s: unknown helper %s", key, name)
 		}
@@ -272,7 +338,11 @@ func main() {
 	}
 	pin := strings.TrimSpace(string(pinBytes))
 
+	specs := strings.Contains(srcText, "const AGENT_SPECS")
 	ai := strings.Index(srcText, "export const agents")
+	if specs {
+		ai = strings.Index(srcText, "const AGENT_SPECS")
+	}
 	if ai < 0 {
 		fatal("agents record not found")
 	}
@@ -281,19 +351,34 @@ func main() {
 		body = body[:ei]
 	}
 	entries := splitEntries(body)
-	if len(entries) != 79 {
-		fatal("expected 79 entries, parsed %d", len(entries))
+	if len(entries) == 0 {
+		fatal("no agent entries parsed")
 	}
 
-	legacyRe := regexp.MustCompile(`(?s)LEGACY_AGENT_PROJECT_SKILL_DIRS = \[(.*?)\]`)
-	lm := legacyRe.FindStringSubmatch(srcText)
-	if lm == nil {
-		fatal("LEGACY_AGENT_PROJECT_SKILL_DIRS not found")
-	}
 	var legacyDirs []string
-	for _, m := range regexp.MustCompile(`'[^']+'`).FindAllString(lm[1], -1) {
-		if d, ok := tsString(m); ok {
-			legacyDirs = append(legacyDirs, d)
+	if specs {
+		legacyRe := regexp.MustCompile(`(?s)legacySkillsDirs:\s*\[(.*?)\]`)
+		seen := map[string]bool{}
+		for _, kv := range entries {
+			for _, lm := range legacyRe.FindAllStringSubmatch(kv[1], -1) {
+				for _, m := range regexp.MustCompile(`'[^']+'`).FindAllString(lm[1], -1) {
+					if d, ok := tsString(m); ok && !seen[d] {
+						seen[d] = true
+						legacyDirs = append(legacyDirs, d)
+					}
+				}
+			}
+		}
+	} else {
+		legacyRe := regexp.MustCompile(`(?s)LEGACY_AGENT_PROJECT_SKILL_DIRS = \[(.*?)\]`)
+		lm := legacyRe.FindStringSubmatch(srcText)
+		if lm == nil {
+			fatal("LEGACY_AGENT_PROJECT_SKILL_DIRS not found")
+		}
+		for _, m := range regexp.MustCompile(`'[^']+'`).FindAllString(lm[1], -1) {
+			if d, ok := tsString(m); ok {
+				legacyDirs = append(legacyDirs, d)
+			}
 		}
 	}
 	sort.Strings(legacyDirs)
@@ -343,6 +428,9 @@ func main() {
 		disp, _ := tsString(e.fields["displayName"])
 		skills, _ := tsString(e.fields["skillsDir"])
 		gsd := convertPath(e.fields["globalSkillsDir"], false)
+		if specs {
+			gsd = convertSpecPath(e.fields["globalSkillsDir"])
+		}
 		if gsd != nil && strings.HasPrefix(*gsd, "UNPARSED:") {
 			fatal("entry %s: %s", key, *gsd)
 		}

@@ -2,16 +2,18 @@ package agents
 
 import (
 	"regexp"
+	"sort"
 	"strings"
 	"testing"
 )
 
-// TestTableComplete verifies the generated table holds all 79 upstream entries
-// from vendored agents.ts @ 57217cf (including the "universal" pseudo-entry),
-// plus the local "omp" addition.
-func TestTableComplete(t *testing.T) {
-	if got, want := len(Table), 80; got != want {
-		t.Fatalf("len(Table) = %d, want %d (upstream agents.ts entries incl. universal, plus local omp)", got, want)
+// TestTableRequiredEntries verifies the upstream pseudo-entry and local
+// addition survive regeneration as upstream agents are added and removed.
+func TestTableRequiredEntries(t *testing.T) {
+	for _, key := range []string{"universal", "omp"} {
+		if _, ok := Table[key]; !ok {
+			t.Errorf("Table does not contain required entry %q", key)
+		}
 	}
 }
 
@@ -59,19 +61,20 @@ func TestGlobalSkillsDirTemplates(t *testing.T) {
 	}
 }
 
-// TestLegacyProjectDirs verifies the legacy agent project skill dirs from
-// upstream agents.ts are present and sorted.
+// TestLegacyProjectDirs verifies regenerated legacy directories remain sorted,
+// unique, and exclude the separately handled root skills directory.
 func TestLegacyProjectDirs(t *testing.T) {
-	want := []string{
-		".cline/skills", ".codex/skills", ".factory/skills", ".github/skills",
-		".kilo/skills", ".kilocode/skills", ".opencode/skills", ".pi/skills",
+	if !sort.StringsAreSorted(LegacyProjectSkillDirs) {
+		t.Error("LegacyProjectSkillDirs is not sorted")
 	}
-	if len(LegacyProjectSkillDirs) != len(want) {
-		t.Fatalf("len(LegacyProjectSkillDirs) = %d, want %d", len(LegacyProjectSkillDirs), len(want))
-	}
-	for i, dir := range want {
-		if LegacyProjectSkillDirs[i] != dir {
-			t.Errorf("LegacyProjectSkillDirs[%d] = %q, want %q", i, LegacyProjectSkillDirs[i], dir)
+	seen := map[string]bool{}
+	for _, dir := range LegacyProjectSkillDirs {
+		if dir == "" || dir == "skills" {
+			t.Errorf("LegacyProjectSkillDirs contains invalid directory %q", dir)
 		}
+		if seen[dir] {
+			t.Errorf("LegacyProjectSkillDirs contains duplicate %q", dir)
+		}
+		seen[dir] = true
 	}
 }
