@@ -308,3 +308,84 @@ func TestAdoptRecoveryRejectsInapplicableAssignmentsExactly(t *testing.T) {
 		}
 	}
 }
+
+func TestAdoptRestoredRecoveryFinalRecordOwnershipOutputs(t *testing.T) {
+	for _, test := range []struct {
+		name       string
+		mutateUnpx func(*lock.File)
+		keepNpx    bool
+		ownership  string
+	}{
+		{name: "remaining npx record", mutateUnpx: func(*lock.File) {}, keepNpx: true, ownership: "dual-tracked"},
+	} {
+		for _, jsonOutput := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/json=%t", test.name, jsonOutput), func(t *testing.T) {
+				local := "local"
+				fixture := writeAdoptRecoveryFixture(t, "pdf", "remote", &local, true, true)
+				originalReads := adoptLockReads
+				t.Cleanup(func() { adoptLockReads = originalReads })
+				adoptLockReads.unpx = func(path string) (*lock.File, error) {
+					file, err := lock.Read(path)
+					if err == nil {
+						test.mutateUnpx(file)
+					}
+					return file, err
+				}
+				if test.keepNpx {
+					adoptLockReads.npx = func(path string, global bool) (*uplock.RawFile, error) {
+						file, err := uplock.ReadRaw(path, global)
+						if err == nil {
+							file.Skills["pdf"] = json.RawMessage(`{"source":"owner/repo"}`)
+						}
+						return file, err
+					}
+				}
+				var metadata adoptBackupMetadata
+				metadataBytes, err := os.ReadFile(fixture.metadataPath)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := json.Unmarshal(metadataBytes, &metadata); err != nil {
+					t.Fatal(err)
+				}
+				candidate := &adoptCandidate{Name: "pdf", CanonicalPath: metadata.CanonicalPath, Scope: "project", Origin: "untracked"}
+				replacement := adoptReplacement{metadata: metadata, backupPath: fixture.backup}
+				unpxLock, err := lock.Read(fixture.project + "/unpx-lock.json")
+				if err != nil {
+					t.Fatal(err)
+				}
+				npxLock, err := uplock.ReadRaw(fixture.project+"/skills-lock.json", false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				outcome, recoveryErr := recoverAdoptReplacementLocked(candidate, replacement, fixture.project+"/unpx-lock.json", fixture.project+"/skills-lock.json", unpxLock, npxLock)
+				if recoveryErr == nil || recoveryErr.Code != "ownership-verification-failed" || outcome.ownership != test.ownership {
+					t.Fatalf("final record outcome = %+v, error = %+v, want %s", outcome, recoveryErr, test.ownership)
+				}
+				var out bytes.Buffer
+				result := &adoptResult{adoptPlanEntry: adoptPlanEntry{Selector: candidate.Selector(), Name: "pdf", Scope: "project", Origin: "untracked"}, Status: "failed", OwnershipResult: new(outcome.ownership), Error: recoveryErr}
+				envelope := adoptEnvelope{Version: 1, Command: "adopt", Results: []adoptResult{*result}, Summary: adoptSummary{Failed: 1}}
+				if jsonOutput {
+					if err := json.NewEncoder(&out).Encode(envelope); err != nil {
+						t.Fatal(err)
+					}
+					var decoded adoptEnvelope
+					if err := json.Unmarshal(out.Bytes(), &decoded); err != nil {
+						t.Fatal(err)
+					}
+					if len(decoded.Results) != 1 || decoded.Results[0].OwnershipResult == nil || *decoded.Results[0].OwnershipResult != test.ownership {
+						t.Fatalf("final record result = %+v, want %s", decoded.Results, test.ownership)
+					}
+				} else {
+					printAdoptResults(&out, []adoptResult{*result})
+					if !strings.Contains(out.String(), "ownership: "+adoptFailedOwnershipPhrase(new(test.ownership))) {
+						t.Fatalf("final record text = %q, want ownership %s", out.String(), test.ownership)
+					}
+				}
+				if _, err := os.Stat(fixture.backup); err != nil {
+					t.Fatalf("inconsistent final records removed backup: %v", err)
+				}
+			})
+		}
+	}
+}
