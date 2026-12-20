@@ -42,6 +42,107 @@ BeforeAll {
     $Script:LocalScript = Join-Path $TestDrive 'install-local.ps1'
     (Get-Content $Script:Installer -Raw) -replace 'https://github\.com/\$Repo/releases/download', 'http://127.0.0.1:18923' |
         Set-Content $Script:LocalScript
+
+    $Script:PowerShellPath = (Get-Process -Id $PID).Path
+
+    function Invoke-InstallerChild {
+        <#
+        .SYNOPSIS
+            Runs the installer in a fresh process with disposable user directories.
+        .DESCRIPTION
+            Captures the child process output and exit code without changing the
+            Pester process environment. UNPX_BIN_DIR is omitted unless explicitly
+            supplied for an override test.
+        .PARAMETER TargetOS
+            Target operating system passed to the real installer entry point.
+        .PARAMETER TargetArch
+            Target architecture passed to the real installer entry point.
+        .PARAMETER BinDirOverride
+            Optional explicit installation directory argument.
+        .PARAMETER BinDirEnvironment
+            Optional UNPX_BIN_DIR value for environment-override coverage.
+        .PARAMETER InstallerPath
+            Installer entry point to invoke. Defaults to the local-release copy.
+        .OUTPUTS
+            PSCustomObject containing process results and disposable paths.
+        #>
+        [CmdletBinding()]
+        param(
+            [Parameter(Mandatory)]
+            [ValidateSet('windows', 'linux', 'darwin')]
+            [string]$TargetOS,
+
+            [Parameter(Mandatory)]
+            [ValidateSet('amd64', 'arm64')]
+            [string]$TargetArch,
+
+            [Parameter()]
+            [string]$BinDirOverride,
+
+            [Parameter()]
+            [string]$BinDirEnvironment,
+
+            [Parameter()]
+            [string]$InstallerPath = $Script:LocalScript
+        )
+
+        $scratch = Join-Path $TestDrive ("child-" + [Guid]::NewGuid().ToString('N'))
+        $homeDirectory = Join-Path $scratch 'home'
+        $userProfile = Join-Path $scratch 'user-profile'
+        $localAppData = Join-Path $scratch 'local-app-data'
+        New-Item -ItemType Directory -Path $homeDirectory, $userProfile, $localAppData | Out-Null
+
+        $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
+        $startInfo.FileName = $Script:PowerShellPath
+        $startInfo.UseShellExecute = $false
+        $startInfo.RedirectStandardOutput = $true
+        $startInfo.RedirectStandardError = $true
+        $startInfo.CreateNoWindow = $true
+        $startInfo.EnvironmentVariables['HOME'] = $homeDirectory
+        $startInfo.EnvironmentVariables['USERPROFILE'] = $userProfile
+        $startInfo.EnvironmentVariables['LOCALAPPDATA'] = $localAppData
+        $startInfo.EnvironmentVariables.Remove('UNPX_BIN_DIR')
+        if ($BinDirEnvironment) {
+            $startInfo.EnvironmentVariables['UNPX_BIN_DIR'] = $BinDirEnvironment
+        }
+
+        $arguments = @(
+            '-NoLogo', '-NoProfile', '-NonInteractive',
+            '-File', $InstallerPath,
+            '-TargetOS', $TargetOS,
+            '-TargetArch', $TargetArch,
+            '-Tag', '2099.1.10100'
+        )
+        if ($BinDirOverride) {
+            $arguments += @('-BinDirOverride', $BinDirOverride)
+        }
+        if ($startInfo.PSObject.Properties.Name -contains 'ArgumentList') {
+            foreach ($argument in $arguments) {
+                $startInfo.ArgumentList.Add($argument)
+            }
+        } else {
+            $startInfo.Arguments = ($arguments | ForEach-Object { '"' + $_.Replace('"', '\"') + '"' }) -join ' '
+        }
+
+        $process = [System.Diagnostics.Process]::new()
+        $process.StartInfo = $startInfo
+        [void]$process.Start()
+        $stdOut = $process.StandardOutput.ReadToEnd()
+        $stdErr = $process.StandardError.ReadToEnd()
+        $process.WaitForExit()
+        $exitCode = $process.ExitCode
+        $process.Dispose()
+
+        [PSCustomObject]@{
+            ExitCode = $exitCode
+            StdOut = $stdOut
+            StdErr = $stdErr
+            Scratch = $scratch
+            Home = $homeDirectory
+            UserProfile = $userProfile
+            LocalAppData = $localAppData
+        }
+    }
 }
 
 AfterAll {
@@ -54,27 +155,33 @@ Describe 'install.ps1' {
             $script:bin = Join-Path $TestDrive ("bin-" + [Guid]::NewGuid().ToString('N'))
         }
         It 'windows/amd64 installs unpx.exe' {
-            & $Script:LocalScript -TargetOS windows -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            $result = Invoke-InstallerChild -TargetOS windows -TargetArch amd64 -BinDirOverride $script:bin
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $script:bin 'unpx.exe') | Should -BeTrue
         }
         It 'windows/arm64 installs unpx.exe' {
-            & $Script:LocalScript -TargetOS windows -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            $result = Invoke-InstallerChild -TargetOS windows -TargetArch arm64 -BinDirOverride $script:bin
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $script:bin 'unpx.exe') | Should -BeTrue
         }
         It 'linux/amd64 installs unpx (no .exe)' {
-            & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $script:bin
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
         }
         It 'linux/arm64 installs unpx (no .exe)' {
-            & $Script:LocalScript -TargetOS linux -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch arm64 -BinDirOverride $script:bin
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
         }
         It 'darwin/amd64 installs unpx (no .exe)' {
-            & $Script:LocalScript -TargetOS darwin -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            $result = Invoke-InstallerChild -TargetOS darwin -TargetArch amd64 -BinDirOverride $script:bin
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
         }
         It 'darwin/arm64 installs unpx (no .exe)' {
-            & $Script:LocalScript -TargetOS darwin -TargetArch arm64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            $result = Invoke-InstallerChild -TargetOS darwin -TargetArch arm64 -BinDirOverride $script:bin
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $script:bin 'unpx') | Should -BeTrue
         }
     }
@@ -130,17 +237,14 @@ Describe 'install.ps1' {
         }
         It 'UNPX_BIN_DIR overrides the default' {
             $custom = Join-Path $TestDrive 'custom'
-            $env:UNPX_BIN_DIR = $custom
-            try {
-                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
-                Test-Path (Join-Path $custom 'unpx') | Should -BeTrue
-            } finally {
-                Remove-Item env:UNPX_BIN_DIR -ErrorAction SilentlyContinue
-            }
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirEnvironment $custom
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
+            Test-Path (Join-Path $custom 'unpx') | Should -BeTrue
         }
         It 'BinDirOverride wins over everything' {
             $custom = Join-Path $TestDrive 'override'
-            & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $custom
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $custom
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $custom 'unpx') | Should -BeTrue
         }
     }
@@ -154,7 +258,8 @@ Describe 'install.ps1' {
             (Get-Content $Script:LocalScript -Raw) -replace 'checksums\.txt', 'checksums-bad.txt' |
                 Set-Content $badScript
             $bin = Join-Path $TestDrive 'bin-bad'
-            try { & $badScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $bin 2>$null } catch { }
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $bin -InstallerPath $badScript
+            $result.ExitCode | Should -Not -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $bin 'unpx') | Should -BeFalse
         }
     }
@@ -170,19 +275,16 @@ Describe 'install.ps1' {
         It 'does not persist BinDirOverride to the user PATH' {
             # Regression: overrides are test seams; persisting a throwaway dir
             # pollutes the user PATH for every future session.
-            & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100' -BinDirOverride $script:bin
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $script:bin
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
             ($userPath -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Not -Contain $script:bin
         }
         It 'does not persist UNPX_BIN_DIR to the user PATH' {
-            $env:UNPX_BIN_DIR = $script:bin
-            try {
-                & $Script:LocalScript -TargetOS linux -TargetArch amd64 -Tag '2099.1.10100'
-                $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-                ($userPath -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Not -Contain $script:bin
-            } finally {
-                Remove-Item env:UNPX_BIN_DIR -ErrorAction SilentlyContinue
-            }
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirEnvironment $script:bin
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
+            $userPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            ($userPath -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Not -Contain $script:bin
         }
         It 'persists the default install dir for future shells' {
             # The default-dir case must still persist: that is the feature.
