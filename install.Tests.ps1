@@ -116,7 +116,7 @@ BeforeAll {
 
         $scratch = if ($ScratchDirectory) { $ScratchDirectory } else { Join-Path $TestDrive ("child-" + [Guid]::NewGuid().ToString('N')) }
         $homeDirectory = Join-Path $scratch 'home'
-        $userProfile = Join-Path $scratch 'user-profile'
+        $userProfile = $homeDirectory
         $localAppData = Join-Path $scratch 'local-app-data'
         New-Item -ItemType Directory -Force -Path $homeDirectory, $userProfile, $localAppData | Out-Null
 
