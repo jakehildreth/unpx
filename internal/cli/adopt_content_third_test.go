@@ -316,6 +316,11 @@ func TestAdoptRestoredRecoveryFinalRecordOwnershipOutputs(t *testing.T) {
 		keepNpx    bool
 		ownership  string
 	}{
+		{name: "inconsistent unpx record", mutateUnpx: func(file *lock.File) {
+			entry := file.Skills["pdf"]
+			entry.Source = "wrong/source"
+			file.Skills["pdf"] = entry
+		}, ownership: "recorded"},
 		{name: "remaining npx record", mutateUnpx: func(*lock.File) {}, keepNpx: true, ownership: "dual-tracked"},
 	} {
 		for _, jsonOutput := range []bool{false, true} {
