@@ -319,6 +319,111 @@ func TestAddArchiveExtractionConfirmation(t *testing.T) {
 	}
 }
 
+func TestAddLargeArchiveDuplicateNameParity(t *testing.T) {
+	const duplicateSkill = `---
+name: impeccable
+description: duplicate priority test
+---
+
+# impeccable
+`
+	payload := tarGzForAdd(t, "repo-main", map[string]string{
+		"skills/winner/SKILL.md":          duplicateSkill,
+		"skills/winner/origin.txt":        "standard-priority",
+		".agents/skills/loser/SKILL.md":   duplicateSkill,
+		".agents/skills/loser/origin.txt": "agent-priority",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/owner/repo/tar.gz/HEAD" {
+			t.Errorf("request path = %q, want fake codeload path", r.URL.Path)
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	restoreHTTP := stubHTTPClient(srv)
+	defer restoreHTTP()
+
+	for _, tt := range []struct {
+		name    string
+		approve bool
+	}{
+		{name: "cancellation does not install"},
+		{name: "approval installs upstream priority copy", approve: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tmp := t.TempDir()
+			origWd, _ := os.Getwd()
+			if err := os.Chdir(tmp); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chdir(origWd) }()
+			t.Setenv("SKILLS_EXTRACT_MAX_FILES", "3")
+
+			originalOptions := sourceFetchOptions
+			sourceFetchOptions = func() fetch.Options {
+				return fetch.Options{ConfirmExtraction: func(message string, initial bool) (bool, error) {
+					for _, want := range []string{"4 entries", "uncompressed bytes"} {
+						if !strings.Contains(message, want) {
+							t.Errorf("confirmation %q does not contain %q", message, want)
+						}
+					}
+					if initial {
+						t.Error("confirmation must default to cancellation")
+					}
+					return tt.approve, nil
+				}}
+			}
+			defer func() { sourceFetchOptions = originalOptions }()
+
+			var out, errOut bytes.Buffer
+			code := Main([]string{"add", "-y", "-a", "claude-code", "-s", "impeccable", "owner/repo"}, &out, &errOut)
+			store := filepath.Join(tmp, ".agents", "skills", "impeccable")
+			lockFile := filepath.Join(tmp, "unpx-lock.json")
+			if !tt.approve {
+				if code != ExitError || !strings.Contains(errOut.String(), "archive extraction cancelled") {
+					t.Fatalf("exit = %d, stderr = %q; want cancellation", code, errOut.String())
+				}
+				if _, err := os.Stat(store); !os.IsNotExist(err) {
+					t.Errorf("cancelled installation wrote a skill: %v", err)
+				}
+				if _, err := os.Stat(lockFile); !os.IsNotExist(err) {
+					t.Errorf("cancelled installation wrote a lock: %v", err)
+				}
+				return
+			}
+
+			if code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			origin, err := os.ReadFile(filepath.Join(store, "origin.txt"))
+			if err != nil {
+				t.Fatalf("installed origin: %v", err)
+			}
+			if string(origin) != "standard-priority" {
+				t.Errorf("installed origin = %q, want standard-priority", origin)
+			}
+			lk, err := lockReadForTest(lockFile)
+			if err != nil {
+				t.Fatalf("read lock: %v", err)
+			}
+			if len(lk.Skills) != 1 {
+				t.Fatalf("lock skills = %d, want 1: %#v", len(lk.Skills), lk.Skills)
+			}
+			entry, ok := lk.Skills["impeccable"]
+			if !ok {
+				t.Fatalf("lock missing impeccable entry: %#v", lk.Skills)
+			}
+			wantHash, err := computeHash(store)
+			if err != nil {
+				t.Fatalf("hash installed skill: %v", err)
+			}
+			if entry.ComputedHash != wantHash {
+				t.Errorf("lock hash = %q, want installed priority-copy hash %q", entry.ComputedHash, wantHash)
+			}
+		})
+	}
+}
+
 func TestAddYesDoesNotBypassNoninteractiveArchiveRejection(t *testing.T) {
 	payload := tarGzForAdd(t, "repo-main", map[string]string{
 		"SKILL.md":    testSkillMD,
