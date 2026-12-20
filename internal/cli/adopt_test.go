@@ -242,7 +242,10 @@ func (f *fakeAdoptPicker) Select(message string, _ []prompt.Option) (string, err
 		return f.scope, nil
 	}
 	if len(f.selectAnswers) == 0 {
-		return f.scope, nil
+		if strings.HasPrefix(message, "content resolution for ") {
+			return f.scope, nil
+		}
+		return "", errors.New("unexpected select: " + message)
 	}
 	answer := f.selectAnswers[0]
 	f.selectAnswers = f.selectAnswers[1:]
@@ -274,6 +277,21 @@ func useFakeAdoptInteraction(t *testing.T, picker *fakeAdoptPicker) {
 	original := adoptInteraction
 	adoptInteraction = func() (bool, adoptPicker) { return true, picker }
 	t.Cleanup(func() { adoptInteraction = original })
+}
+
+func TestFakeAdoptPickerLifecycleFallbackIsContentOnly(t *testing.T) {
+	picker := &fakeAdoptPicker{scope: "preserve"}
+	for _, message := range []string{
+		"select source for project:untracked:pdf",
+		"select repository path for project:untracked:pdf",
+	} {
+		if _, err := picker.Select(message, nil); err == nil || !strings.Contains(err.Error(), "unexpected select: "+message) {
+			t.Errorf("Select(%q) error = %v, want unexpected-select", message, err)
+		}
+	}
+	if got, err := picker.Select("content resolution for pdf", nil); err != nil || got != "preserve" {
+		t.Errorf("lifecycle content resolution = %q, %v; want preserve", got, err)
+	}
 }
 
 func TestAdoptInteractiveCombinedDiscovery(t *testing.T) {
