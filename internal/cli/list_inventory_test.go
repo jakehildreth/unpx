@@ -671,3 +671,57 @@ func TestListMetadataSanitization(t *testing.T) {
 		})
 	}
 }
+
+func TestListJSONEmptyTrackerMetadata(t *testing.T) {
+	root := t.TempDir()
+	store := filepath.Join(root, ".agents", "skills")
+	for _, name := range []string{"tracked-empty", "untracked"} {
+		writeInventorySkill(t, store, name)
+	}
+	lockBody := `{"version":1,"skills":{
+		"tracked-empty":{"source":"","sourceType":""},
+		"missing-empty":{"source":"","sourceType":""}
+	}}`
+	if err := os.WriteFile(filepath.Join(root, "unpx-lock.json"), []byte(lockBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 3 {
+		t.Fatalf("rows = %s, want tracked, missing, and untracked", out.String())
+	}
+	for i := range 2 {
+		for _, field := range []string{"source", "sourceType"} {
+			value, present := rows[i][field]
+			if !present || value != "" {
+				t.Errorf("row %d %s = %#v (present %v), want empty string", i, field, value, present)
+			}
+		}
+		for _, field := range []string{"sourceUrl", "renamedFrom"} {
+			if value, present := rows[i][field]; present {
+				t.Errorf("row %d %s = %#v, want omitted", i, field, value)
+			}
+		}
+	}
+	for _, field := range []string{"source", "sourceUrl", "sourceType", "renamedFrom", "managedBy"} {
+		value, present := rows[2][field]
+		if !present || value != nil {
+			t.Errorf("untracked %s = %#v (present %v), want explicit null", field, value, present)
+		}
+	}
+}

@@ -96,6 +96,12 @@ func (e listEntry) MarshalJSON() ([]byte, error) {
 		}
 		return nil
 	}
+	trackerMetadata := func(value string) *string {
+		if e.ManagedBy == "" {
+			return nil
+		}
+		return &value
+	}
 	var path *string
 	if e.Status != "missing" {
 		path = &e.Path
@@ -113,8 +119,8 @@ func (e listEntry) MarshalJSON() ([]byte, error) {
 		ManagedBy   *string  `json:"managedBy"`
 	}{
 		Name: e.Name, Path: path, Scope: e.Scope, Agents: e.Agents,
-		Source: optional(e.Source), SourceURL: optionalMetadata(e.SourceURL),
-		SourceType: optional(e.SourceType), RenamedFrom: optionalMetadata(e.RenamedFrom),
+		Source: trackerMetadata(e.Source), SourceURL: optionalMetadata(e.SourceURL),
+		SourceType: trackerMetadata(e.SourceType), RenamedFrom: optionalMetadata(e.RenamedFrom),
 		Status: e.Status, ManagedBy: optional(e.ManagedBy),
 	})
 }
