@@ -58,6 +58,16 @@ func (p *Picker) Select(message string, opts []Option) (string, error) {
 	return result, nil
 }
 
+// Input runs a single free-form text prompt through the same interaction seam.
+func (p *Picker) Input(message string) (string, error) {
+	var result string
+	field := huh.NewInput().Title(message).Value(&result)
+	if err := runForm(field); err != nil {
+		return "", err
+	}
+	return result, nil
+}
+
 // SelectScope runs the upstream "Installation scope" picker. Returns true
 // for global.
 func (p *Picker) SelectScope() (bool, error) {

@@ -515,6 +515,15 @@ func discoverSkillDirs(root string) []string {
 // discoverSkillDirsWithFullDepth optionally retains priority results and runs
 // the recursive fallback, matching upstream's explicit-selection retry.
 func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
+	return discoverSkillDirsWithNamePolicy(root, fullDepth, true, false)
+}
+
+// discoverSkillDirsForAdoption retains every physical same-named skill path.
+func discoverSkillDirsForAdoption(root string) []string {
+	return discoverSkillDirsWithNamePolicy(root, true, false, true)
+}
+
+func discoverSkillDirsWithNamePolicy(root string, fullDepth, deduplicateNames, unrestricted bool) []string {
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil
@@ -524,6 +533,10 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 		return nil
 	}
 	root = realRoot
+	definitionExists := hasSkillMDWithinRoot
+	if unrestricted {
+		definitionExists = hasAdoptSkillMDWithinRoot
+	}
 
 	var dirs []string
 	seen := make(map[string]bool)
@@ -535,7 +548,7 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 			}
 			seen[found] = true
 			name := skillFrontmatterName(found)
-			if name != "" {
+			if deduplicateNames && name != "" {
 				if seenNames[name] {
 					continue
 				}
@@ -545,7 +558,7 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 		}
 	}
 
-	if hasSkillMDWithinRoot(root, realRoot) {
+	if definitionExists(root, realRoot) {
 		appendDirs([]string{root})
 		if !fullDepth {
 			return dirs
@@ -572,10 +585,14 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 		if i > 0 || searchPathIsContainer {
 			maxDepth = 3
 		}
-		appendDirs(collectSkillDirs(dir, maxDepth, 1, realRoot))
+		appendDirs(collectSkillDirs(dir, maxDepth, 1, realRoot, definitionExists))
 	}
 	if len(dirs) == 0 || fullDepth {
-		appendDirs(findFallbackSkillDirs(root, 0, realRoot))
+		if unrestricted {
+			appendDirs(findFallbackSkillDirsWithLimit(root, 0, realRoot, -1, definitionExists))
+		} else {
+			appendDirs(findFallbackSkillDirs(root, 0, realRoot))
+		}
 	}
 	return dirs
 }
@@ -665,7 +682,7 @@ func resolveRealCase(root, relPath, realRoot string) (string, bool) {
 
 // collectSkillDirs walks a priority container to maxDepth. A directory with
 // SKILL.md is a leaf; skipped containers are not descended into.
-func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string {
+func collectSkillDirs(dir string, maxDepth, depth int, realRoot string, definitionExists func(string, string) bool) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -678,7 +695,7 @@ func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string
 		}
 		child := filepath.Join(dir, entry.Name())
 		if hasSkillMD(child) {
-			if hasSkillMDWithinRoot(child, realRoot) {
+			if definitionExists(child, realRoot) {
 				dirs = append(dirs, child)
 			}
 			continue
@@ -686,14 +703,18 @@ func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string
 		if depth >= maxDepth || containerSkipDirs[entry.Name()] {
 			continue
 		}
-		dirs = append(dirs, collectSkillDirs(child, maxDepth, depth+1, realRoot)...)
+		dirs = append(dirs, collectSkillDirs(child, maxDepth, depth+1, realRoot, definitionExists)...)
 	}
 	return dirs
 }
 
 // findFallbackSkillDirs reproduces upstream's depth-five recursive fallback.
 func findFallbackSkillDirs(dir string, depth int, realRoot string) []string {
-	if depth > 5 {
+	return findFallbackSkillDirsWithLimit(dir, depth, realRoot, 5, hasSkillMDWithinRoot)
+}
+
+func findFallbackSkillDirsWithLimit(dir string, depth int, realRoot string, maxDepth int, definitionExists func(string, string) bool) []string {
+	if maxDepth >= 0 && depth > maxDepth {
 		return nil
 	}
 	entries, err := os.ReadDir(dir)
@@ -702,14 +723,14 @@ func findFallbackSkillDirs(dir string, depth int, realRoot string) []string {
 	}
 
 	var dirs []string
-	if hasSkillMDWithinRoot(dir, realRoot) {
+	if definitionExists(dir, realRoot) {
 		dirs = append(dirs, dir)
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() || fallbackSkipDirs[entry.Name()] {
+		if !entry.IsDir() || maxDepth >= 0 && fallbackSkipDirs[entry.Name()] {
 			continue
 		}
-		dirs = append(dirs, findFallbackSkillDirs(filepath.Join(dir, entry.Name()), depth+1, realRoot)...)
+		dirs = append(dirs, findFallbackSkillDirsWithLimit(filepath.Join(dir, entry.Name()), depth+1, realRoot, maxDepth, definitionExists)...)
 	}
 	return dirs
 }
@@ -735,6 +756,21 @@ func realPathWithinRoot(realRoot, path string) (string, bool) {
 func hasSkillMD(dir string) bool {
 	info, err := os.Stat(filepath.Join(dir, "SKILL.md"))
 	return err == nil && !info.IsDir()
+}
+
+// hasAdoptSkillMDWithinRoot accepts the same case-insensitive definition names
+// as canonical adoption validation without changing add traversal semantics.
+func hasAdoptSkillMDWithinRoot(dir, realRoot string) bool {
+	skillFile, ok := findListSkillFile(dir)
+	if !ok {
+		return false
+	}
+	realSkillMD, ok := realPathWithinRoot(realRoot, skillFile)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(realSkillMD)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // hasSkillMDWithinRoot checks the resolved SKILL.md before any later parse.

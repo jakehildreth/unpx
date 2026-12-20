@@ -30,6 +30,8 @@ type adoptOptions struct {
 	all     bool
 	json    bool
 	skills  []string
+	sources map[string]string
+	paths   map[string]string
 }
 
 type adoptError struct {
@@ -109,6 +111,7 @@ type adoptPicker interface {
 	Select(message string, opts []prompt.Option) (string, error)
 	MultiSelect(message string, opts []prompt.Option) ([]string, error)
 	Confirm(message string, initial bool) (bool, error)
+	Input(message string) (string, error)
 }
 
 // adoptInteraction is the single CLI-boundary interaction injection seam.
@@ -145,8 +148,9 @@ func adoptUsage(code, message string, details map[string]any) *adoptError {
 }
 
 func parseAdoptArgs(argv []string) (*adoptOptions, *adoptError) {
-	opts := &adoptOptions{}
-	for _, arg := range argv {
+	opts := &adoptOptions{sources: map[string]string{}, paths: map[string]string{}}
+	for i := 0; i < len(argv); i++ {
+		arg := argv[i]
 		switch arg {
 		case "-g", "--global":
 			opts.global = true
@@ -158,7 +162,25 @@ func parseAdoptArgs(argv []string) (*adoptOptions, *adoptError) {
 			opts.all = true
 		case "--json":
 			opts.json = true
+		case "--source", "--path":
+			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "-") {
+				return nil, adoptUsage("missing-flag-value", fmt.Sprintf("%s requires a value", arg), nil)
+			}
+			i++
+			if err := addAdoptAssignment(opts, arg, argv[i]); err != nil {
+				return nil, err
+			}
 		default:
+			if strings.HasPrefix(arg, "--source=") || strings.HasPrefix(arg, "--path=") {
+				flag, value, _ := strings.Cut(arg, "=")
+				if value == "" {
+					return nil, adoptUsage("missing-flag-value", fmt.Sprintf("%s requires a value", flag), nil)
+				}
+				if err := addAdoptAssignment(opts, flag, value); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if strings.HasPrefix(arg, "-") {
 				return nil, adoptUsage("unknown-flag", fmt.Sprintf("unknown flag %q", arg), nil)
 			}
@@ -169,6 +191,24 @@ func parseAdoptArgs(argv []string) (*adoptOptions, *adoptError) {
 		return nil, adoptUsage("conflicting-selection", "positional skills and --all are mutually exclusive", nil)
 	}
 	return opts, nil
+}
+
+func addAdoptAssignment(opts *adoptOptions, flag, input string) *adoptError {
+	key, value, ok := strings.Cut(input, "=")
+	expected := "<owner/repo>"
+	values := opts.sources
+	if flag == "--path" {
+		expected = "<repo/path>"
+		values = opts.paths
+	}
+	if !ok || key == "" || value == "" {
+		return adoptUsage("invalid-assignment", fmt.Sprintf("invalid %s assignment %q; use <skill>=%s", flag, input, expected), nil)
+	}
+	if _, exists := values[key]; exists {
+		return adoptUsage("duplicate-input-key", fmt.Sprintf("duplicate %s assignment for %q", flag, key), nil)
+	}
+	values[key] = value
+	return nil
 }
 
 func runAdopt(argv []string, out, errOut io.Writer) int {
@@ -224,10 +264,14 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 	if cancelled || len(selected) == 0 {
 		return finishAdoptEmpty(opts.json, out)
 	}
+	sourceAssignments, pathAssignments, inputErr := validateAdoptAssignments(opts, selected)
+	if inputErr != nil {
+		return finishAdoptUsage(opts.json, inputErr, out, errOut)
+	}
 
 	prepared := make(map[string]adoptPrepared)
 	for _, candidate := range selected {
-		prepareAdoptCandidate(candidate, envelope, prepared, fetchOpts)
+		prepareAdoptCandidate(candidate, envelope, prepared, fetchOpts, sourceAssignments, pathAssignments, interactive, picker)
 	}
 	if !opts.json && len(envelope.Plan) > 0 {
 		printAdoptPlan(out, envelope.Plan)
@@ -659,7 +703,7 @@ func matchAdoptSelector(input string, candidates []*adoptCandidate) ([]*adoptCan
 	return matches, nil
 }
 
-func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, prepared map[string]adoptPrepared, fetchOpts fetch.Options) {
+func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, prepared map[string]adoptPrepared, fetchOpts fetch.Options, sourceAssignments, pathAssignments map[string]string, interactive bool, picker adoptPicker) {
 	base := adoptPlanEntry{Selector: candidate.Selector(), Name: candidate.Name, Scope: candidate.Scope, Origin: candidate.Origin}
 	result := adoptResult{adoptPlanEntry: base}
 	if candidate.Origin == "unpx" {
@@ -691,13 +735,57 @@ func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, p
 		return
 	}
 	if candidate.Origin == "untracked" {
-		result.Status = "failed"
-		result.OwnershipResult = new("unchanged")
-		result.Error = &adoptError{
-			Code:    "source-not-found",
-			Message: fmt.Sprintf("no skills.sh source found for %q; use --source <skill>=<owner/repo>", candidate.Selector()),
-			Details: map[string]any{},
+		resolution, adoptErr := resolveAdoptUntracked(candidate, fetchOpts, sourceAssignments, pathAssignments, interactive, picker)
+		if adoptErr != nil {
+			if sourceName, ok := adoptErr.Details["source"].(string); ok && sourceName != "" {
+				base.Source = new(sourceName)
+			}
+			if repoPath, ok := adoptErr.Details["path"].(string); ok && repoPath != "" {
+				base.Path = new(repoPath)
+			}
+			result.adoptPlanEntry = base
+			result.Status = "failed"
+			result.OwnershipResult = new("unchanged")
+			result.Error = adoptErr
+			envelope.Results = append(envelope.Results, result)
+			return
 		}
+		if resolution.Skip {
+			result.Status = "skipped"
+			result.OwnershipResult = new("unchanged")
+			result.SkipReason = new("user-skipped")
+			envelope.Results = append(envelope.Results, result)
+			return
+		}
+		agents, agentHashes, err := discoverAdoptAgentCopies(candidate)
+		if err != nil {
+			result.Status = "failed"
+			result.OwnershipResult = new("unchanged")
+			result.Error = &adoptError{
+				Code:    "ownership-verification-failed",
+				Message: fmt.Sprintf("failed to verify ownership for %q: %v", candidate.Selector(), err),
+				Details: map[string]any{},
+			}
+			envelope.Results = append(envelope.Results, result)
+			return
+		}
+		base.Source = new(resolution.Source)
+		base.Path = new(resolution.Path)
+		base.ContentAction = new("exact")
+		base.OwnershipAction = new("record")
+		entry := lock.Entry{
+			Source: resolution.Source, SourceURL: resolution.SourceURL, SourceType: string(source.TypeGitHub),
+			SkillPath: resolution.Path, ComputedHash: resolution.Hash, RemoteHash: resolution.Hash,
+			Agents: agents, AgentHashes: agentHashes, Mode: lock.ModeSymlink,
+		}
+		if len(agentHashes) > 0 {
+			entry.Mode = lock.ModeCopy
+		} else if len(agents) > 0 {
+			entry.Mode = lock.ModeSymlink
+		}
+		prepared[candidate.Selector()] = adoptPrepared{candidate: candidate, entry: entry, canonicalHash: resolution.Hash}
+		result.adoptPlanEntry = base
+		envelope.Plan = append(envelope.Plan, base)
 		envelope.Results = append(envelope.Results, result)
 		return
 	}
@@ -992,8 +1080,67 @@ func adoptRemoteSkillRoot(candidate *adoptCandidate, fetched *fetchedSource) (st
 	return "", errors.New("installed skill not found")
 }
 
+func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
+	candidate := item.candidate
+	unpxPath, err := lockPath(candidate.Global())
+	if err != nil {
+		failAdopt(result, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "unchanged", nil)
+		return
+	}
+	if err := os.MkdirAll(filepath.Dir(unpxPath), 0o755); err != nil {
+		failAdopt(result, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "unchanged", nil)
+		return
+	}
+	release, err := lock.Acquire(unpxPath)
+	if err != nil {
+		failAdopt(result, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %s", candidate.Selector(), adoptLockCause(err)), "unchanged", nil)
+		return
+	}
+	defer release()
+	unpxLock, err := lock.Read(unpxPath)
+	if err != nil {
+		failAdopt(result, "lock-read-failed", fmt.Sprintf("failed to read unpx lock for %q: %v", candidate.Selector(), err), "unchanged", nil)
+		return
+	}
+	if _, exists := unpxLock.Skills[candidate.Name]; exists {
+		result.Status = "skipped"
+		result.OwnershipResult = new("already-unpx")
+		result.SkipReason = new("already-adopted")
+		return
+	}
+	if valid, cause := validateAdoptCanonical(candidate.CanonicalPath); !valid {
+		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: canonical skill changed during adoption: %s", candidate.Selector(), cause), "unchanged", nil)
+		return
+	}
+	currentHash, err := hashAdoptCanonical(candidate)
+	if err != nil || currentHash != item.canonicalHash {
+		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: canonical content changed during adoption", candidate.Selector()), "unchanged", nil)
+		return
+	}
+	unpxLock.Skills[candidate.Name] = item.entry
+	if err := adoptLockWrites.unpx(unpxPath, unpxLock); err != nil {
+		observed, readErr := lock.Read(unpxPath)
+		if readErr != nil {
+			failAdopt(result, "ownership-transfer-failed", fmt.Sprintf("ownership transfer failed for %q during write unpx lock: %v", candidate.Selector(), readErr), "unknown", map[string]any{"operation": "write unpx lock", "inconsistencies": []adoptInconsistency{}})
+			return
+		}
+		if _, recorded := observed.Skills[candidate.Name]; recorded {
+			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: unpx write returned an error after recording", candidate.Selector()), "recorded", nil)
+			return
+		}
+		failAdopt(result, "lock-write-failed", fmt.Sprintf("failed to write unpx lock for %q: %v", candidate.Selector(), err), "unchanged", nil)
+		return
+	}
+	result.Status = "adopted"
+	result.OwnershipResult = new("recorded")
+}
+
 func executeAdopt(item adoptPrepared, result *adoptResult) {
 	candidate := item.candidate
+	if candidate.Origin == "untracked" {
+		executeAdoptUntracked(item, result)
+		return
+	}
 	unpxPath, err := lockPath(candidate.Global())
 	if err != nil {
 		failAdopt(result, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "unchanged", nil)

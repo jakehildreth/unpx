@@ -372,10 +372,12 @@ Work through the milestones in order. Each milestone ends on its completion crit
 ### M6. `adopt` (compatibility alias `import`)
 - Discovers npx-tracked and canonical untracked candidates with physical `(scope, origin, installed name)` identity. `import` routes through the same flow.
 - Transfers npx ownership with staged validation, fixed mutex order, unpx-first writes, npx removal second, and observed-state rollback. Does not rewrite canonical content or agent-specific installations during npx adoption.
+- Resolves canonical untracked skills through byte-exact skills.sh display names or manual GitHub sources. Fetches every viable current-HEAD candidate, preserves duplicate repository paths, and compares whole-folder hashes. Automatically adopts only one exact physical match with no unresolved alternate.
+- Supports interactive source/path selection and repeatable keyed `--source` / `--path` assignments for residual ambiguity. Exact-content adoption records equal local and remote baselines without changing canonical files or agent-specific installations. Remote mismatches require an explicit content decision.
 - Emits schema v2 local, remote, and independent-copy baselines. Recomputes hashes with unpx's whole-folder algorithm instead of copying npx hashes.
 - An unknown upstream schema version is an error with a clear message. Never fails silently.
 
-**Done when:** tests cover global v3 and project v1/v2 adoption, idempotent retry, dual-track reconciliation, invalid canonical failure, rollback, and exact text/JSON output.
+**Done when:** tests cover global v3 and project v1/v2 adoption, idempotent retry, dual-track reconciliation, invalid canonical failure, rollback, exact-name filtering, duplicate paths, unique-hash automation, unresolved alternates, manual sources, keyed validation, source failure continuation, and exact text/JSON output.
 
 ### M7. Distribution
 - Release workflow builds six targets: windows, darwin, linux × amd64, arm64.
