@@ -248,6 +248,74 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 	return nil
 }
 
+// listAgentSkillsDir keeps list-only upstream path semantics out of the shared
+// resolver used by state-changing commands.
+func listAgentSkillsDir(name string, global bool) (string, error) {
+	if !global {
+		return agentSkillsDir(name, false)
+	}
+	return expandListPathTemplate(agents.Table[name].GlobalSkillsDir), nil
+}
+
+// expandListPathTemplate expands list discovery templates with upstream envHome
+// and OpenClaw pick-existing behavior.
+func expandListPathTemplate(t string) string {
+	home, _ := os.UserHomeDir()
+	configHome := strings.TrimSpace(getenv("XDG_CONFIG_HOME"))
+	if configHome == "" && home != "" {
+		configHome = filepath.Join(home, ".config")
+	}
+
+	r := strings.NewReplacer("{home}", home, "{configHome}", configHome)
+	t = r.Replace(t)
+
+	// Choose the first path whose parent exists, or the first path when none exists.
+	for {
+		start := strings.Index(t, "{pickExisting:")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(t[start:], "}")
+		if end < 0 {
+			break
+		}
+		end += start
+		choices := strings.Split(t[start+len("{pickExisting:"):end], "|")
+		selected := choices[0]
+		for _, choice := range choices {
+			if _, err := os.Stat(filepath.Dir(choice)); err == nil {
+				selected = choice
+				break
+			}
+		}
+		t = t[:start] + selected + t[end+1:]
+	}
+
+	// An unset variable anchors a relative fallback at HOME. Explicit values remain unchanged.
+	for {
+		start := strings.Index(t, "{env:")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(t[start:], "}")
+		if end < 0 {
+			break
+		}
+		end += start
+		inner := t[start+5 : end]
+		name, def, _ := strings.Cut(inner, "|")
+		val := strings.TrimSpace(getenv(name))
+		if val == "" {
+			val = def
+			if !filepath.IsAbs(val) {
+				val = filepath.Join(home, val)
+			}
+		}
+		t = t[:start] + val + t[end+1:]
+	}
+	return filepath.FromSlash(t)
+}
+
 // listSkillMatchesAgents filters by discovered installations. Canonical skills
 // match agents that read the canonical directory; agent copies match their readers.
 func listSkillMatchesAgents(skill listEntry, filters []string, global bool, canonicalDir string) (bool, error) {
@@ -265,7 +333,7 @@ func listSkillMatchesAgents(skill listEntry, filters []string, global bool, cano
 		if global && listAgentReadsCanonicalGlobal(agent) {
 			return true, nil
 		}
-		path, err := agentSkillsDir(name, global)
+		path, err := listAgentSkillsDir(name, global)
 		if err != nil {
 			return false, err
 		}
@@ -366,7 +434,7 @@ func listAgentDirectories(global bool, canonicalDir string) (map[string][]string
 			if agent.GlobalSkillsDir == "" {
 				continue
 			}
-			path = expandPathTemplate(agent.GlobalSkillsDir)
+			path = expandListPathTemplate(agent.GlobalSkillsDir)
 		} else {
 			path = filepath.Join(cwd, filepath.FromSlash(agent.SkillsDir))
 		}

@@ -219,11 +219,11 @@ func agentSkillsDir(name string, global bool) (string, error) {
 	return filepath.Join(cwd, filepath.FromSlash(a.SkillsDir)), nil
 }
 
-// expandPathTemplate expands {home}, {configHome}, {env:VAR|default}, and
-// {pickExisting:...} templates from the embedded agent table.
+// expandPathTemplate expands {home}, {configHome}, and {env:VAR|default}
+// templates from the embedded agent table.
 func expandPathTemplate(t string) string {
 	home, _ := os.UserHomeDir()
-	configHome := strings.TrimSpace(getenv("XDG_CONFIG_HOME"))
+	configHome := getenv("XDG_CONFIG_HOME")
 	if configHome == "" && home != "" {
 		configHome = filepath.Join(home, ".config")
 	}
@@ -231,31 +231,7 @@ func expandPathTemplate(t string) string {
 	r := strings.NewReplacer("{home}", home, "{configHome}", configHome)
 	t = r.Replace(t)
 
-	// {pickExisting:first|second|fallback}: choose the first path whose parent
-	// exists, or the first path when none exists (upstream OpenClaw semantics).
-	for {
-		start := strings.Index(t, "{pickExisting:")
-		if start < 0 {
-			break
-		}
-		end := strings.Index(t[start:], "}")
-		if end < 0 {
-			break
-		}
-		end += start
-		choices := strings.Split(t[start+len("{pickExisting:"):end], "|")
-		selected := choices[0]
-		for _, choice := range choices {
-			if _, err := os.Stat(filepath.Dir(choice)); err == nil {
-				selected = choice
-				break
-			}
-		}
-		t = t[:start] + selected + t[end+1:]
-	}
-
-	// {env:VAR|default}: an unset variable anchors a relative fallback at HOME,
-	// matching upstream envHome. Explicit environment values remain unchanged.
+	// {env:VAR|default}
 	for {
 		start := strings.Index(t, "{env:")
 		if start < 0 {
@@ -268,12 +244,9 @@ func expandPathTemplate(t string) string {
 		end += start
 		inner := t[start+5 : end]
 		name, def, _ := strings.Cut(inner, "|")
-		val := strings.TrimSpace(getenv(name))
+		val := getenv(name)
 		if val == "" {
 			val = def
-			if !filepath.IsAbs(val) {
-				val = filepath.Join(home, val)
-			}
 		}
 		t = t[:start] + val + t[end+1:]
 	}
