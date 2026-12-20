@@ -11,10 +11,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 	"unpx/internal/agents"
 	"unpx/internal/lock"
 	"unpx/internal/uplock"
 
+	"golang.org/x/text/unicode/norm"
 	"gopkg.in/yaml.v3"
 )
 
@@ -256,7 +259,7 @@ func discoverCanonicalSkills(storeDir, scope string) ([]listEntry, error) {
 		if !ok {
 			continue
 		}
-		identity := sanitizeName(name)
+		identity := normalizeListSkillIdentity(name)
 		if seen[identity] {
 			continue
 		}
@@ -364,14 +367,76 @@ func findListLock(locks map[string]listEntry, name string) (string, listEntry, b
 	if e, ok := locks[name]; ok {
 		return name, e, true
 	}
-	identity := sanitizeName(name)
+	identity := normalizeListSkillIdentity(name)
 	for _, key := range sortedListLockKeys(locks) {
 		e := locks[key]
-		if sanitizeName(key) == identity || (e.RenamedFrom != "" && sanitizeName(e.RenamedFrom) == identity) {
+		if normalizeListSkillIdentity(key) == identity || (e.RenamedFrom != "" && normalizeListSkillIdentity(e.RenamedFrom) == identity) {
 			return key, e, true
 		}
 	}
 	return "", listEntry{}, false
+}
+
+// normalizeListSkillIdentity ports upstream sanitizeName for list correlation:
+// lowercase NFC, retain the ASCII normalization, and keep non-ASCII-only names
+// distinct by Unicode letter, mark, and number identity.
+func normalizeListSkillIdentity(name string) string {
+	normalized := norm.NFC.String(strings.ToLower(name))
+	var ascii strings.Builder
+	separator := false
+	for _, r := range normalized {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '_' {
+			ascii.WriteRune(r)
+			separator = false
+		} else if !separator {
+			ascii.WriteByte('-')
+			separator = true
+		}
+	}
+	sanitized := strings.Trim(ascii.String(), ".-")
+	if strings.ContainsAny(sanitized, "abcdefghijklmnopqrstuvwxyz0123456789") {
+		return truncateListIdentity(sanitized)
+	}
+
+	var nonASCII strings.Builder
+	separator = false
+	for _, r := range normalized {
+		if unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) {
+			nonASCII.WriteRune(r)
+			separator = false
+		} else if !separator {
+			nonASCII.WriteByte('-')
+			separator = true
+		}
+	}
+	var cleaned strings.Builder
+	afterSeparator := true
+	for _, r := range nonASCII.String() {
+		if unicode.IsMark(r) && afterSeparator {
+			continue
+		}
+		cleaned.WriteRune(r)
+		afterSeparator = r == '-'
+	}
+	result := strings.TrimRight(cleaned.String(), "-")
+	if result == "" {
+		result = sanitized
+	}
+	if result == "" {
+		return "unnamed-skill"
+	}
+	return truncateListIdentity(result)
+}
+
+func truncateListIdentity(value string) string {
+	if len(value) <= 255 {
+		return value
+	}
+	end := 255
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
 }
 
 func sortedListLockKeys(locks map[string]listEntry) []string {
@@ -388,7 +453,11 @@ func sortListEntries(entries []listEntry) {
 		if entries[i].ManagedBy != entries[j].ManagedBy {
 			return entries[i].ManagedBy == "unpx"
 		}
-		return strings.ToLower(entries[i].Name) < strings.ToLower(entries[j].Name)
+		left, right := strings.ToLower(entries[i].Name), strings.ToLower(entries[j].Name)
+		if left != right {
+			return left < right
+		}
+		return entries[i].Name < entries[j].Name
 	})
 }
 

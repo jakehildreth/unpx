@@ -398,3 +398,141 @@ func TestListDefinitionCompatibility(t *testing.T) {
 		})
 	}
 }
+
+func TestListNonASCIIIdentities(t *testing.T) {
+	tests := []struct {
+		name   string
+		global bool
+	}{
+		{name: "project"},
+		{name: "global", global: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			cwd := root
+			if tt.global {
+				t.Setenv("HOME", root)
+				t.Setenv("USERPROFILE", root)
+				t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg"))
+				cwd = t.TempDir()
+			}
+			store := filepath.Join(root, ".agents", "skills")
+			for _, name := range []string{"代码审查", "レビュー"} {
+				writeInventorySkill(t, store, name)
+			}
+			oldWD, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chdir(cwd); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+			args := []string{"list", "--json"}
+			if tt.global {
+				args = append(args, "--global")
+			}
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 2 {
+				t.Fatalf("rows = %s, want both non-ASCII skills", out.String())
+			}
+			got := map[string]bool{rows[0]["name"].(string): true, rows[1]["name"].(string): true}
+			if !got["代码审查"] || !got["レビュー"] {
+				t.Errorf("rows = %+v", rows)
+			}
+		})
+	}
+}
+
+func TestListNFCLockCorrelation(t *testing.T) {
+	root := t.TempDir()
+	store := filepath.Join(root, ".agents", "skills", "accented")
+	if err := os.MkdirAll(store, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	content := "---\nname: café\ndescription: NFC skill\n---\n"
+	if err := os.WriteFile(filepath.Join(store, "SKILL.md"), []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockBody := "{\"version\":1,\"skills\":{\"cafe\\u0301\":{\"source\":\"acme/nfc\",\"sourceType\":\"github\"}}}"
+	if err := os.WriteFile(filepath.Join(root, "unpx-lock.json"), []byte(lockBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 1 || rows[0]["name"] != "café" || rows[0]["managedBy"] != "unpx" {
+		t.Errorf("rows = %s, want one NFC/NFD tracked relationship", out.String())
+	}
+}
+
+func TestListCaseTieOrderingDeterministic(t *testing.T) {
+	root := t.TempDir()
+	lockBody := `{"version":1,"skills":{"foo":{"source":"acme/foo","sourceType":"github"},"Foo":{"source":"acme/Foo","sourceType":"github"}}}`
+	if err := os.WriteFile(filepath.Join(root, "unpx-lock.json"), []byte(lockBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+	wantText := "Missing: in the lock file, not on disk\n" +
+		"  unpx\n" +
+		"    Foo  Source: acme/Foo\n" +
+		"    foo  Source: acme/foo\n"
+	var firstJSON string
+	for range 25 {
+		var textOut, textErr bytes.Buffer
+		if code := Main([]string{"list"}, &textOut, &textErr); code != ExitOK {
+			t.Fatalf("text exit = %d, stderr = %q", code, textErr.String())
+		}
+		if textOut.String() != wantText {
+			t.Fatalf("text order mismatch\n--- got ---\n%s\n--- want ---\n%s", textOut.String(), wantText)
+		}
+
+		var jsonOut, jsonErr bytes.Buffer
+		if code := Main([]string{"list", "--json"}, &jsonOut, &jsonErr); code != ExitOK {
+			t.Fatalf("json exit = %d, stderr = %q", code, jsonErr.String())
+		}
+		if firstJSON == "" {
+			firstJSON = jsonOut.String()
+		} else if jsonOut.String() != firstJSON {
+			t.Fatalf("JSON order changed between invocations\n--- first ---\n%s\n--- next ---\n%s", firstJSON, jsonOut.String())
+		}
+		var rows []map[string]any
+		if err := json.Unmarshal(jsonOut.Bytes(), &rows); err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 2 || rows[0]["name"] != "Foo" || rows[1]["name"] != "foo" {
+			t.Fatalf("JSON rows = %s", jsonOut.String())
+		}
+	}
+}
