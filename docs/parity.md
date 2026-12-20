@@ -90,7 +90,9 @@ Behavior notes:
 - Discovery starts with valid skills in the canonical on-disk store and every
   known agent-specific directory, whether or not the agent is detected. Copies
   and symlinks deduplicate by normalized identity; canonical paths win, then the
-  first agent path in deterministic order. JSON retains discovered agent associations.
+  first agent path in deterministic order. Global environment defaults anchor at
+  home, OpenClaw uses upstream pick-existing paths, and Universal filtering reads
+  the canonical directory. JSON retains discovered agent associations.
 - Independent correlation with the unpx and upstream locks produces Tracked,
   Missing, and Untracked text groups. Dual-tracked skills repeat under the `unpx`
   and `npx` subsections. JSON emits one row per tracking relationship and includes

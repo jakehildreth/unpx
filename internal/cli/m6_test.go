@@ -30,7 +30,10 @@ func fixtureSrc(t *testing.T, name string) string {
 // chdir runs the rest of the test in dir.
 func chdir(t *testing.T, dir string) {
 	t.Helper()
-	orig, _ := os.Getwd()
+	orig, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := os.Chdir(dir); err != nil {
 		t.Fatal(err)
 	}

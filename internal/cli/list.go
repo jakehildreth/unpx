@@ -262,6 +262,9 @@ func listSkillMatchesAgents(skill listEntry, filters []string, global bool, cano
 		if global && agent.GlobalSkillsDir == "" {
 			continue
 		}
+		if global && listAgentReadsCanonicalGlobal(agent) {
+			return true, nil
+		}
 		path, err := agentSkillsDir(name, global)
 		if err != nil {
 			return false, err
@@ -277,6 +280,16 @@ func listSkillMatchesAgents(skill listEntry, filters []string, global bool, cano
 		}
 	}
 	return false, nil
+}
+
+// listAgentReadsCanonicalGlobal mirrors upstream readsCanonicalGlobally and
+// getAgentBaseDir rather than relying on the configured output directory.
+func listAgentReadsCanonicalGlobal(agent agents.Agent) bool {
+	if agent.GlobalSkillsDir == "" || !agent.GlobalReadsCanonical {
+		return false
+	}
+	return agent.SkillsDir == ".agents/skills" || agent.GlobalSkillsDir == ".agents/skills" ||
+		agent.GlobalSkillsDir == "{home}/.agents/skills"
 }
 
 // discoverListSkills scans the canonical store first, then every known agent

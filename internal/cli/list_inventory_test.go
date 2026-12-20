@@ -44,10 +44,8 @@ func setupMixedInventory(t *testing.T, global bool) {
 	npxPath := filepath.Join(root, "skills-lock.json")
 	npxVersion := 2
 	if global {
-		t.Setenv("HOME", root)
-		t.Setenv("USERPROFILE", root)
-		state := filepath.Join(root, "xdg")
-		t.Setenv("XDG_STATE_HOME", state)
+		isolateListGlobalEnvironment(t, root)
+		state := filepath.Join(root, "xdg-state")
 		cwd = t.TempDir()
 		unpxPath = filepath.Join(state, "unpx", ".unpx-lock.json")
 		npxPath = filepath.Join(state, "skills", ".skill-lock.json")
@@ -412,9 +410,7 @@ func TestListNonASCIIIdentities(t *testing.T) {
 			root := t.TempDir()
 			cwd := root
 			if tt.global {
-				t.Setenv("HOME", root)
-				t.Setenv("USERPROFILE", root)
-				t.Setenv("XDG_STATE_HOME", filepath.Join(root, "xdg"))
+				isolateListGlobalEnvironment(t, root)
 				cwd = t.TempDir()
 			}
 			store := filepath.Join(root, ".agents", "skills")
@@ -551,10 +547,8 @@ func TestListLeadingSeparatorCorrelation(t *testing.T) {
 			cwd := root
 			lockPath := filepath.Join(root, "unpx-lock.json")
 			if tt.global {
-				t.Setenv("HOME", root)
-				t.Setenv("USERPROFILE", root)
-				state := filepath.Join(root, "xdg")
-				t.Setenv("XDG_STATE_HOME", state)
+				isolateListGlobalEnvironment(t, root)
+				state := filepath.Join(root, "xdg-state")
 				cwd = t.TempDir()
 				lockPath = filepath.Join(state, "unpx", ".unpx-lock.json")
 			}

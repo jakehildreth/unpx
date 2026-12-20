@@ -10,22 +10,153 @@ import (
 	"testing"
 )
 
-func chdirListTest(t *testing.T, dir string) {
+func isolateListGlobalEnvironment(t *testing.T, home string) {
 	t.Helper()
-	oldWD, err := os.Getwd()
-	if err != nil {
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg-state"))
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("HERMES_HOME", "")
+}
+
+func TestListGlobalDefaultEnvironmentDirectories(t *testing.T) {
+	tests := []struct {
+		name  string
+		agent string
+		dir   string
+	}{
+		{name: "Claude default", agent: "claude-code", dir: ".claude"},
+		{name: "Hermes default", agent: "hermes-agent", dir: ".hermes"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			isolateListGlobalEnvironment(t, home)
+			writeInventorySkill(t, filepath.Join(home, tt.dir, "skills"), "default-skill")
+			chdir(t, t.TempDir())
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"list", "--global", "--json"}, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0]["name"] != "default-skill" {
+				t.Fatalf("rows = %s, want default %s discovery", out.String(), tt.agent)
+			}
+			wantPath := filepath.Join(home, tt.dir, "skills", "default-skill")
+			if rows[0]["path"] != wantPath {
+				t.Errorf("path = %v, want %q", rows[0]["path"], wantPath)
+			}
+			agents, ok := rows[0]["agents"].([]any)
+			if !ok || len(agents) != 1 || agents[0] != tt.agent {
+				t.Errorf("agents = %#v, want %s", rows[0]["agents"], tt.agent)
+			}
+		})
+	}
+}
+
+func TestListGlobalOpenClawDiscovery(t *testing.T) {
+	tests := []struct {
+		name         string
+		existingDirs []string
+		installDir   string
+	}{
+		{name: "OpenClaw wins existing priority", existingDirs: []string{".clawdbot", ".openclaw"}, installDir: ".openclaw"},
+		{name: "Clawdbot existing choice", existingDirs: []string{".clawdbot"}, installDir: ".clawdbot"},
+		{name: "Moltbot existing choice", existingDirs: []string{".moltbot"}, installDir: ".moltbot"},
+		{name: "OpenClaw default", installDir: ".openclaw"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			home := t.TempDir()
+			isolateListGlobalEnvironment(t, home)
+			for _, dir := range tt.existingDirs {
+				if err := os.MkdirAll(filepath.Join(home, dir), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			writeInventorySkill(t, filepath.Join(home, tt.installDir, "skills"), "openclaw-skill")
+			chdir(t, t.TempDir())
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"list", "--global", "--json"}, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0]["name"] != "openclaw-skill" {
+				t.Fatalf("rows = %s, want OpenClaw discovery", out.String())
+			}
+			wantPath := filepath.Join(home, tt.installDir, "skills", "openclaw-skill")
+			if rows[0]["path"] != wantPath {
+				t.Errorf("path = %v, want %q", rows[0]["path"], wantPath)
+			}
+		})
+	}
+}
+
+func TestListGlobalUniversalFilter(t *testing.T) {
+	home := t.TempDir()
+	isolateListGlobalEnvironment(t, home)
+	writeInventorySkill(t, filepath.Join(home, ".agents", "skills"), "universal-tracked")
+	writeInventorySkill(t, filepath.Join(home, ".agents", "skills"), "universal-untracked")
+	writeInventorySkill(t, filepath.Join(home, ".claude", "skills"), "claude-excluded")
+	lockPath := filepath.Join(home, "xdg-state", "unpx", ".unpx-lock.json")
+	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chdir(dir); err != nil {
+	lockBody := `{"version":1,"skills":{"universal-tracked":{"source":"acme/universal","sourceType":"github"}}}`
+	if err := os.WriteFile(lockPath, []byte(lockBody), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+	chdir(t, t.TempDir())
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"list", "--global", "--agent", "universal", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	var rows []map[string]any
+	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 || rows[0]["name"] != "universal-tracked" || rows[1]["name"] != "universal-untracked" {
+		t.Errorf("rows = %s, want canonical tracked and untracked Universal skills", out.String())
+	}
+}
+
+func TestListGlobalEnvironmentIsolation(t *testing.T) {
+	home := t.TempDir()
+	inheritedConfig := t.TempDir()
+	inheritedClaude := t.TempDir()
+	inheritedHermes := t.TempDir()
+	writeInventorySkill(t, filepath.Join(inheritedConfig, "agents", "skills"), "inherited-universal")
+	writeInventorySkill(t, filepath.Join(inheritedClaude, "skills"), "inherited-claude")
+	writeInventorySkill(t, filepath.Join(inheritedHermes, "skills"), "inherited-hermes")
+	t.Setenv("XDG_CONFIG_HOME", inheritedConfig)
+	t.Setenv("CLAUDE_CONFIG_DIR", inheritedClaude)
+	t.Setenv("HERMES_HOME", inheritedHermes)
+	isolateListGlobalEnvironment(t, home)
+	chdir(t, t.TempDir())
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"list", "--global", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	if out.String() != "[]\n" {
+		t.Errorf("inherited global paths were scanned: %s", out.String())
+	}
 }
 
 func TestListAgentDirectoryDiscovery(t *testing.T) {
 	root := t.TempDir()
 	writeInventorySkill(t, filepath.Join(root, ".claude", "skills"), "manual-skill")
-	chdirListTest(t, root)
+	chdir(t, root)
 
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
@@ -77,7 +208,7 @@ func TestListAgentDeduplication(t *testing.T) {
 			for _, dir := range []string{".claude", ".adal"} {
 				writeInventorySkill(t, filepath.Join(root, dir, "skills"), "shared-skill")
 			}
-			chdirListTest(t, root)
+			chdir(t, root)
 
 			var out, errOut bytes.Buffer
 			if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
@@ -119,7 +250,7 @@ func TestListAgentSymlinkDeduplication(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Skipf("directory symlinks unavailable: %v", err)
 	}
-	chdirListTest(t, root)
+	chdir(t, root)
 
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
@@ -151,11 +282,8 @@ func setupListFilterFixture(t *testing.T, global bool) {
 	npxPath := filepath.Join(root, "skills-lock.json")
 	npxVersion := 2
 	if global {
-		t.Setenv("HOME", root)
-		t.Setenv("USERPROFILE", root)
-		state := filepath.Join(root, "xdg")
-		t.Setenv("XDG_STATE_HOME", state)
-		t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(root, ".claude"))
+		isolateListGlobalEnvironment(t, root)
+		state := filepath.Join(root, "xdg-state")
 		cwd = t.TempDir()
 		unpxPath = filepath.Join(state, "unpx", ".unpx-lock.json")
 		npxPath = filepath.Join(state, "skills", ".skill-lock.json")
@@ -183,7 +311,7 @@ func setupListFilterFixture(t *testing.T, global bool) {
 			t.Fatal(err)
 		}
 	}
-	chdirListTest(t, cwd)
+	chdir(t, cwd)
 }
 
 func TestListAgentFiltering(t *testing.T) {
@@ -254,15 +382,12 @@ func TestListGlobalAgentDiscovery(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			home := t.TempDir()
-			t.Setenv("HOME", home)
-			t.Setenv("USERPROFILE", home)
-			t.Setenv("XDG_STATE_HOME", filepath.Join(home, "xdg"))
-			t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+			isolateListGlobalEnvironment(t, home)
 			writeInventorySkill(t, filepath.Join(home, ".claude", "skills"), "global-skill")
 			if tt.canonical {
 				writeInventorySkill(t, filepath.Join(home, ".agents", "skills"), "global-skill")
 			}
-			chdirListTest(t, t.TempDir())
+			chdir(t, t.TempDir())
 
 			var out, errOut bytes.Buffer
 			if code := Main([]string{"list", "--global", "--json"}, &out, &errOut); code != ExitOK {
