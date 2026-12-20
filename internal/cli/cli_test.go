@@ -30,6 +30,24 @@ func TestSubcommandHelpShortCircuits(t *testing.T) {
 	}
 }
 
+func TestAdoptHelpJSONEnvelope(t *testing.T) {
+	for _, cmd := range []string{"adopt", "import"} {
+		for _, helpFlag := range []string{"--help", "-h"} {
+			t.Run(cmd+" "+helpFlag, func(t *testing.T) {
+				var out, errOut bytes.Buffer
+				if code := Main([]string{cmd, helpFlag, "--json"}, &out, &errOut); code != ExitOK {
+					t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+				}
+				envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+				if envelope.Version != 1 || envelope.Command != "adopt" || len(envelope.Plan) != 0 ||
+					len(envelope.Results) != 0 || len(envelope.Errors) != 0 || errOut.Len() != 0 {
+					t.Errorf("help envelope = %+v, stderr = %q", envelope, errOut.String())
+				}
+			})
+		}
+	}
+}
+
 // TestRemoveHelpIsSpecific verifies remove-family help prints the
 // remove-specific help (upstream showRemoveHelp), not the general help.
 func TestRemoveHelpIsSpecific(t *testing.T) {

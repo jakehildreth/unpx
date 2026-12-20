@@ -18,6 +18,9 @@ import (
 // CurrentVersion is the unpx lock schema version this binary writes.
 const CurrentVersion = 2
 
+// ErrHeld is returned when another process holds the lockfile.
+var ErrHeld = errors.New("another unpx process is running (lock file held)")
+
 // Mode records what was done on disk for a skill.
 type Mode string
 

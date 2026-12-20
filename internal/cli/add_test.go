@@ -258,7 +258,10 @@ func TestAddEndToEnd(t *testing.T) {
 }
 
 func TestAddCopyModeRecordsIndependentAgentBaseline(t *testing.T) {
-	payload := tarGzForAdd(t, "repo-main", map[string]string{"SKILL.md": testSkillMD})
+	payload := tarGzForAdd(t, "repo-main", map[string]string{
+		"SKILL.md":                  testSkillMD,
+		"node_modules/pkg/index.js": "excluded from agent copies",
+	})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write(payload)
 	}))
@@ -276,8 +279,19 @@ func TestAddCopyModeRecordsIndependentAgentBaseline(t *testing.T) {
 		t.Fatal(err)
 	}
 	entry := adopted.Skills["pdf"]
-	if entry.RemoteHash != entry.ComputedHash || entry.AgentHashes["claude-code"] != entry.ComputedHash {
-		t.Errorf("copy v2 baselines = %+v", entry)
+	canonicalHash, err := computeHash(filepath.Join(tmp, ".agents", "skills", "pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentHash, err := computeHash(filepath.Join(tmp, ".claude", "skills", "pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.RemoteHash != entry.ComputedHash || entry.ComputedHash != canonicalHash {
+		t.Errorf("copy canonical baselines = %+v, canonical hash %q", entry, canonicalHash)
+	}
+	if entry.AgentHashes["claude-code"] != agentHash || agentHash == canonicalHash {
+		t.Errorf("copy agent baseline = %q, actual %q, canonical %q", entry.AgentHashes["claude-code"], agentHash, canonicalHash)
 	}
 }
 

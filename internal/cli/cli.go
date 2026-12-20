@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"golang.org/x/term"
 )
@@ -66,6 +67,9 @@ func Main(argv []string, out, errOut io.Writer) int {
 	// flow (upstream cli.ts @ 57217cf pre-dispatch check).
 	if cmd != "--help" && cmd != "-h" && cmd != "--version" && cmd != "-v" &&
 		containsHelpFlag(argv[1:]) {
+		if (cmd == "adopt" || cmd == "import") && slices.Contains(argv[1:], "--json") {
+			return finishAdoptEmpty(true, out)
+		}
 		if cmd == "remove" {
 			_, _ = fmt.Fprint(out, removeHelp)
 		} else {

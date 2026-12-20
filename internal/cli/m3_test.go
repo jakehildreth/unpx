@@ -167,6 +167,43 @@ func TestRemoveOwnedSkill(t *testing.T) {
 	}
 }
 
+func TestRemovePartialPrunesRemovedAgentHashes(t *testing.T) {
+	proj := setupProjectWithSkill(t)
+	codexDir := filepath.Join(proj, ".codex", "skills", "pdf")
+	if err := os.MkdirAll(codexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(codexDir, "SKILL.md"), []byte(testSkillMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	body := `{"version":2,"skills":{"pdf":{
+		"source":"owner/repo","sourceType":"github","computedHash":"abc",
+		"agents":["claude-code","codex"],"agentHashes":{"claude-code":"claude-hash","codex":"codex-hash"},"mode":"copy"
+	}}}`
+	if err := os.WriteFile(filepath.Join(proj, "unpx-lock.json"), []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"remove", "-y", "-a", "claude-code", "pdf"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	adopted, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := adopted.Skills["pdf"]
+	if len(entry.Agents) != 1 || entry.Agents[0] != "codex" {
+		t.Errorf("remaining agents = %v", entry.Agents)
+	}
+	if len(entry.AgentHashes) != 1 || entry.AgentHashes["codex"] != "codex-hash" {
+		t.Errorf("remaining agent hashes = %+v", entry.AgentHashes)
+	}
+	if _, err := os.Stat(codexDir); err != nil {
+		t.Errorf("remaining codex copy: %v", err)
+	}
+}
+
 // TestRemoveAll verifies --all removes only unpx-lock entries.
 func TestRemoveAll(t *testing.T) {
 	proj := setupProjectWithSkill(t)

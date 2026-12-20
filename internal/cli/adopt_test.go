@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unpx/internal/fetch"
 	"unpx/internal/lock"
 	"unpx/internal/prompt"
 	"unpx/internal/uplock"
@@ -442,6 +443,75 @@ func TestAdoptRenamedSkillPreservesInstalledIdentityAndAgentCopy(t *testing.T) {
 	}
 }
 
+func TestAdoptUnpxWriteAfterApplyRecovery(t *testing.T) {
+	for _, rollbackFails := range []bool{false, true} {
+		t.Run(fmt.Sprintf("rollbackFails=%t", rollbackFails), func(t *testing.T) {
+			isolateGlobal(t)
+			project := t.TempDir()
+			chdir(t, project)
+			writeAdoptLocalNpx(t, project, "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+			originalWrites := adoptLockWrites
+			t.Cleanup(func() { adoptLockWrites = originalWrites })
+			unpxCalls := 0
+			adoptLockWrites.unpx = func(path string, file *lock.File) error {
+				unpxCalls++
+				if unpxCalls == 1 {
+					if err := originalWrites.unpx(path, file); err != nil {
+						return err
+					}
+					return errors.New("injected unpx post-apply failure")
+				}
+				if rollbackFails {
+					return errors.New("injected unpx rollback failure")
+				}
+				return originalWrites.unpx(path, file)
+			}
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitError {
+				t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+			}
+			envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+			if len(envelope.Results) != 1 || envelope.Results[0].Error == nil {
+				t.Fatalf("write-after-apply result = %+v", envelope)
+			}
+			result := envelope.Results[0]
+			adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, unpxOwned := adopted.Skills["pdf"]
+			npx, err := uplock.ReadProject(filepath.Join(project, "skills-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, npxOwned := npx.Skills["pdf"]
+			if rollbackFails {
+				if result.Error.Code != "ownership-rollback-failed" || result.OwnershipResult == nil ||
+					*result.OwnershipResult != "dual-tracked" || !unpxOwned || !npxOwned {
+					t.Errorf("rollback failure = %+v, unpx %t, npx %t", result, unpxOwned, npxOwned)
+				}
+				inconsistencies, ok := result.Error.Details["inconsistencies"].([]any)
+				if !ok || len(inconsistencies) != 1 {
+					t.Errorf("rollback inconsistencies = %#v", result.Error.Details["inconsistencies"])
+				}
+			} else {
+				if result.Error.Code != "lock-write-failed" || result.OwnershipResult == nil ||
+					*result.OwnershipResult != "rolled-back" || unpxOwned || !npxOwned {
+					t.Errorf("successful rollback = %+v, unpx %t, npx %t", result, unpxOwned, npxOwned)
+				}
+				inconsistencies, ok := result.Error.Details["inconsistencies"].([]any)
+				if !ok || len(inconsistencies) != 0 {
+					t.Errorf("successful rollback inconsistencies = %#v", result.Error.Details["inconsistencies"])
+				}
+			}
+			if unpxCalls != 2 {
+				t.Errorf("unpx write calls = %d, want write plus rollback", unpxCalls)
+			}
+		})
+	}
+}
+
 func TestAdoptNpxWriteFailureRollsBackUnpx(t *testing.T) {
 	isolateGlobal(t)
 	project := t.TempDir()
@@ -463,6 +533,10 @@ func TestAdoptNpxWriteFailureRollsBackUnpx(t *testing.T) {
 		envelope.Results[0].OwnershipResult == nil || *envelope.Results[0].OwnershipResult != "rolled-back" {
 		t.Errorf("rollback result = %+v", envelope)
 	}
+	inconsistencies, ok := envelope.Results[0].Error.Details["inconsistencies"].([]any)
+	if !ok || len(inconsistencies) != 0 {
+		t.Errorf("rollback inconsistencies = %#v, want []", envelope.Results[0].Error.Details["inconsistencies"])
+	}
 	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
 	if err != nil {
 		t.Fatal(err)
@@ -479,12 +553,44 @@ func TestAdoptNpxWriteFailureRollsBackUnpx(t *testing.T) {
 	}
 }
 
+func TestAdoptUnchangedFailureUsesEmptyInconsistenciesArray(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	writeAdoptLocalNpx(t, project, "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+	unpxBody := `{"version":2,"skills":{"pdf":{"source":"../original","sourceType":"local","computedHash":"keep"}}}`
+	if err := os.WriteFile(filepath.Join(project, "unpx-lock.json"), []byte(unpxBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	originalWrites := adoptLockWrites
+	t.Cleanup(func() { adoptLockWrites = originalWrites })
+	adoptLockWrites.npx = func(string, *uplock.RawFile) error {
+		return errors.New("injected npx write failure")
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Results) != 1 || envelope.Results[0].Error == nil ||
+		envelope.Results[0].Error.Code != "lock-write-failed" ||
+		envelope.Results[0].OwnershipResult == nil || *envelope.Results[0].OwnershipResult != "unchanged" {
+		t.Errorf("unchanged failure = %+v", envelope)
+	}
+	inconsistencies, ok := envelope.Results[0].Error.Details["inconsistencies"].([]any)
+	if !ok || len(inconsistencies) != 0 {
+		t.Errorf("unchanged inconsistencies = %#v, want []", envelope.Results[0].Error.Details["inconsistencies"])
+	}
+}
+
 func TestAdoptRollbackFailurePreservesDualTrackingAndRetries(t *testing.T) {
 	isolateGlobal(t)
 	project := t.TempDir()
 	chdir(t, project)
 	writeAdoptLocalNpx(t, project, "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
 	originalWrites := adoptLockWrites
+	t.Cleanup(func() { adoptLockWrites = originalWrites })
 	unpxCalls := 0
 	adoptLockWrites.unpx = func(path string, file *lock.File) error {
 		unpxCalls++
@@ -623,6 +729,313 @@ func TestAdoptNpxDirectorySkillPath(t *testing.T) {
 	}
 	if entry.ComputedHash != localHash || entry.RemoteHash == "" || entry.RemoteHash == localHash || entry.SkillPath != "skills/pdf" {
 		t.Errorf("directory path baselines = %+v", entry)
+	}
+}
+
+func TestAdoptLocalSymlinkCanonical(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	sourceDir := writeAdoptSkill(t, filepath.Join(project, "original"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+	canonical := filepath.Join(project, ".agents", "skills", "pdf")
+	if err := os.MkdirAll(filepath.Dir(canonical), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(sourceDir, canonical); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+	npxBody := `{"version":2,"skills":{"pdf":{"source":"../original","sourceType":"local","computedHash":"legacy"}}}`
+	if err := os.WriteFile(filepath.Join(project, "skills-lock.json"), []byte(npxBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHash, err := computeHash(sourceDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.Skills["pdf"].ComputedHash != wantHash || adopted.Skills["pdf"].RemoteHash != "" {
+		t.Errorf("local symlink baselines = %+v, want hash %q", adopted.Skills["pdf"], wantHash)
+	}
+}
+
+func TestAdoptRejectsConcurrentChangesBeforeWrite(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(project string) error
+	}{
+		{name: "npx record removed", mutate: func(project string) error {
+			return os.WriteFile(filepath.Join(project, "skills-lock.json"), []byte(`{"version":2,"skills":{}}`), 0o644)
+		}},
+		{name: "npx metadata modified", mutate: func(project string) error {
+			body := `{"version":2,"skills":{"pdf":{"source":"other/repo","sourceType":"github","computedHash":"changed"}}}`
+			return os.WriteFile(filepath.Join(project, "skills-lock.json"), []byte(body), 0o644)
+		}},
+		{name: "canonical content modified", mutate: func(project string) error {
+			path := filepath.Join(project, ".agents", "skills", "pdf", "SKILL.md")
+			return os.WriteFile(path, []byte("---\nname: pdf\ndescription: Changed\n---\n"), 0o644)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			isolateGlobal(t)
+			project := t.TempDir()
+			chdir(t, project)
+			writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+			npxBody := `{"version":2,"skills":{"pdf":{
+				"source":"owner/repo","sourceUrl":"https://github.com/owner/repo","sourceType":"github",
+				"ref":"main","skillPath":"skills/pdf/SKILL.md","computedHash":"legacy"
+			}}}`
+			if err := os.WriteFile(filepath.Join(project, "skills-lock.json"), []byte(npxBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			payload := tarGzForAdd(t, "repo-main", map[string]string{"skills/pdf/SKILL.md": "---\nname: pdf\ndescription: PDF\n---\n"})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if err := tt.mutate(project); err != nil {
+					t.Errorf("mutate fixture: %v", err)
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+				_, _ = w.Write(payload)
+			}))
+			defer server.Close()
+			defer stubFetchClient(server)()
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitError {
+				t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+			}
+			envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+			if len(envelope.Results) != 1 || envelope.Results[0].Status != "failed" ||
+				envelope.Results[0].Error == nil || envelope.Results[0].Error.Code != "ownership-verification-failed" ||
+				envelope.Results[0].OwnershipResult == nil || *envelope.Results[0].OwnershipResult != "unchanged" {
+				t.Errorf("concurrent-change result = %+v", envelope)
+			}
+			adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := adopted.Skills["pdf"]; ok {
+				t.Error("concurrent change still wrote unpx ownership")
+			}
+			npx, err := uplock.ReadProject(filepath.Join(project, "skills-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch tt.name {
+			case "npx record removed":
+				if _, ok := npx.Skills["pdf"]; ok {
+					t.Error("removed npx record was resurrected")
+				}
+			case "npx metadata modified":
+				if npx.Skills["pdf"].Source != "other/repo" {
+					t.Errorf("modified npx record = %+v", npx.Skills["pdf"])
+				}
+			default:
+				if npx.Skills["pdf"].Source != "owner/repo" {
+					t.Errorf("canonical-change npx record = %+v", npx.Skills["pdf"])
+				}
+			}
+		})
+	}
+}
+
+func TestAdoptAgentHashFailurePreventsOwnershipMutation(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	writeAdoptLocalNpx(t, project, "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+	agentDir, err := agentSkillsDir("claude-code", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentCopy := writeAdoptSkill(t, agentDir, "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+	if err := os.WriteFile(filepath.Join(agentCopy, "support.txt"), []byte("support"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	originalHash := adoptAgentHash
+	t.Cleanup(func() { adoptAgentHash = originalHash })
+	adoptAgentHash = func(path string) (string, error) {
+		if path == agentCopy {
+			return "", errors.New("injected unreadable support file")
+		}
+		return computeHash(path)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Results) != 1 || envelope.Results[0].Error == nil ||
+		envelope.Results[0].Error.Code != "ownership-verification-failed" ||
+		envelope.Results[0].OwnershipResult == nil || *envelope.Results[0].OwnershipResult != "unchanged" {
+		t.Errorf("agent hash failure = %+v", envelope)
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := adopted.Skills["pdf"]; ok {
+		t.Error("agent hash failure wrote unpx ownership")
+	}
+	npx, err := uplock.ReadProject(filepath.Join(project, "skills-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := npx.Skills["pdf"]; !ok {
+		t.Error("agent hash failure removed npx ownership")
+	}
+}
+
+func TestAdoptExplicitInvalidUntrackedSelection(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	canonical := filepath.Join(project, ".agents", "skills", "broken")
+	if err := os.MkdirAll(filepath.Dir(canonical), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(project, "missing"), canonical); err != nil {
+		t.Skipf("directory symlinks unavailable: %v", err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt", "broken", "-p", "-y", "--json"}, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Results) != 1 || envelope.Results[0].Error == nil ||
+		envelope.Results[0].Error.Code != "invalid-canonical-skill" ||
+		envelope.Results[0].OwnershipResult == nil || *envelope.Results[0].OwnershipResult != "unchanged" {
+		t.Errorf("invalid untracked result = %+v", envelope)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Main([]string{"adopt", "--all", "-p", "-y", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("--all exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	all := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(all.Plan) != 0 || len(all.Results) != 0 || all.Summary.Adopted != 0 || all.Summary.Failed != 0 {
+		t.Errorf("invalid untracked entered --all: %+v", all)
+	}
+}
+
+func TestAdoptJSONDoesNotPromptForOversizedArchive(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+	npxBody := `{"version":2,"skills":{"pdf":{
+		"source":"owner/repo","sourceUrl":"https://github.com/owner/repo","sourceType":"github",
+		"ref":"main","skillPath":"skills/pdf/SKILL.md","computedHash":"legacy"
+	}}}`
+	if err := os.WriteFile(filepath.Join(project, "skills-lock.json"), []byte(npxBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	payload := tarGzForAdd(t, "repo-main", map[string]string{
+		"skills/pdf/SKILL.md":    "---\nname: pdf\ndescription: PDF\n---\n",
+		"skills/pdf/support.txt": "support",
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer server.Close()
+	defer stubFetchClient(server)()
+	t.Setenv("SKILLS_EXTRACT_MAX_FILES", "1")
+	originalOptions := sourceFetchOptions
+	t.Cleanup(func() { sourceFetchOptions = originalOptions })
+	prompted := false
+	sourceFetchOptions = func() fetch.Options {
+		return fetch.Options{ConfirmExtraction: func(string, bool) (bool, error) {
+			prompted = true
+			return true, nil
+		}}
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Results) != 1 || envelope.Results[0].Error == nil ||
+		envelope.Results[0].Error.Code != "source-fetch-failed" ||
+		!strings.Contains(envelope.Results[0].Error.Message, "interactive confirmation required") {
+		t.Errorf("oversized archive result = %+v", envelope)
+	}
+	if prompted {
+		t.Error("JSON adoption invoked the interactive archive confirmation")
+	}
+	npx, err := uplock.ReadProject(filepath.Join(project, "skills-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := npx.Skills["pdf"]; !ok {
+		t.Error("oversized archive failure removed npx ownership")
+	}
+}
+
+func TestAdoptProjectV1TransfersOwnership(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	canonical := writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+	npxBody := `{"version":1,"skills":{"pdf":{"source":"../original","sourceType":"local","computedHash":"legacy"}}}`
+	if err := os.WriteFile(filepath.Join(project, "skills-lock.json"), []byte(npxBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Results) != 1 || envelope.Results[0].Status != "adopted" {
+		t.Errorf("project-v1 result = %+v", envelope)
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantHash, err := computeHash(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.Version != 2 || adopted.Skills["pdf"].ComputedHash != wantHash || adopted.Skills["pdf"].RemoteHash != "" {
+		t.Errorf("project-v1 v2 output = %+v", adopted)
+	}
+	npx, err := uplock.ReadProject(filepath.Join(project, "skills-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := npx.Skills["pdf"]; ok {
+		t.Error("project-v1 npx record remains")
+	}
+}
+
+func TestAdoptTypedErrorClassification(t *testing.T) {
+	_, err := fetchSourceWithOptions("https://example.com/repo.git", fetch.Options{})
+	if !errors.Is(err, errSourceUnsupported) {
+		t.Errorf("unsupported source error = %v, want errSourceUnsupported", err)
+	}
+	for _, err := range []error{
+		fmt.Errorf("wrapped: %w", lock.ErrHeld),
+		fmt.Errorf("wrapped: %w", uplock.ErrMutexHeld),
+	} {
+		if got := adoptLockCause(err); got != "another unpx process is running" {
+			t.Errorf("adoptLockCause(%v) = %q", err, got)
+		}
+	}
+	plain := errors.New("prefix another unpx process is running suffix")
+	if got := adoptLockCause(plain); got != plain.Error() {
+		t.Errorf("substring-only contention was misclassified: %q", got)
 	}
 }
 

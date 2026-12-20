@@ -3,6 +3,7 @@ package lock
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -276,6 +277,9 @@ func TestContention(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "another unpx process") {
 		t.Errorf("contention error should match spec wording, got: %v", err)
+	}
+	if !errors.Is(err, ErrHeld) {
+		t.Errorf("contention error = %v, want ErrHeld", err)
 	}
 
 	release()

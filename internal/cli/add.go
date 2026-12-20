@@ -207,6 +207,8 @@ type fetchedSource struct {
 	result *fetch.Result
 }
 
+var errSourceUnsupported = errors.New("source is not supported")
+
 // sourceFetchOptions enables archive confirmation only for an interactive
 // terminal. Installation flags such as -y do not bypass this safety prompt.
 var sourceFetchOptions = func() fetch.Options {
@@ -218,6 +220,10 @@ var sourceFetchOptions = func() fetch.Options {
 
 // fetchSource parses and fetches the source string.
 func fetchSource(input string) (*fetchedSource, error) {
+	return fetchSourceWithOptions(input, sourceFetchOptions())
+}
+
+func fetchSourceWithOptions(input string, opts fetch.Options) (*fetchedSource, error) {
 	src, err := source.Parse(input, source.Options{})
 	if err != nil {
 		return nil, err
@@ -227,16 +233,19 @@ func fetchSource(input string) (*fetchedSource, error) {
 	case source.TypeGitHub:
 		ownerRepo := githubOwnerRepo(src.URL)
 		if ownerRepo == "" {
-			return nil, fmt.Errorf("cannot derive owner/repo from %q", src.URL)
+			return nil, fmt.Errorf("%w: cannot derive owner/repo from %q", errSourceUnsupported, src.URL)
 		}
-		res, err := fetch.GitHubArchive(ownerRepo, src.Ref, sourceFetchOptions())
+		res, err := fetch.GitHubArchive(ownerRepo, src.Ref, opts)
 		if err != nil {
 			return nil, err
 		}
 		return &fetchedSource{src: src, result: res}, nil
 
 	case source.TypeDownload:
-		res, err := fetch.Download(src.URL, sourceFetchOptions())
+		res, err := fetch.Download(src.URL, opts)
+		if errors.Is(err, fetch.ErrGitNotSupported) {
+			return nil, fmt.Errorf("%w: %v", errSourceUnsupported, err)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -247,7 +256,7 @@ func fetchSource(input string) (*fetchedSource, error) {
 		return &fetchedSource{src: src}, nil
 
 	default:
-		return nil, fmt.Errorf("source type %q is not yet supported", src.Type)
+		return nil, fmt.Errorf("%w: source type %q is not yet supported", errSourceUnsupported, src.Type)
 	}
 }
 
@@ -361,6 +370,17 @@ func computeHash(root string) (string, error) {
 		h.Write(data)
 	}
 	return fmt.Sprintf("%x", h.Sum(nil)), nil
+}
+
+func hashIndependentAgentResult(res *link.Result) (string, bool, error) {
+	if res.Skipped || res.Mode != link.ModeCopy && !res.LinkFailed {
+		return "", false, nil
+	}
+	hash, err := computeHash(res.Path)
+	if err != nil {
+		return "", false, err
+	}
+	return hash, true, nil
 }
 
 // runAddFlow executes add end to end.
@@ -865,6 +885,7 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 	// Link/copy into each agent dir.
 	usedMode := mode
 	installedAgents := []string{}
+	agentHashes := make(map[string]string)
 	for _, agent := range targetAgents {
 		agentDir, err := agentSkillsDir(agent, opts.global)
 		if err != nil {
@@ -879,6 +900,13 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 			return fmt.Errorf("install for %s: %w", agent, err)
 		}
 		usedMode = res.Mode
+		agentHash, independent, err := hashIndependentAgentResult(res)
+		if err != nil {
+			return fmt.Errorf("hash agent copy for %s: %w", agent, err)
+		}
+		if independent {
+			agentHashes[agent] = agentHash
+		}
 		if !res.Skipped {
 			installedAgents = append(installedAgents, agent)
 		}
@@ -908,11 +936,8 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 	if fs.src.Type != source.TypeLocal {
 		entry.RemoteHash = hash
 	}
-	if usedMode == link.ModeCopy {
-		entry.AgentHashes = make(map[string]string, len(installedAgents))
-		for _, agent := range installedAgents {
-			entry.AgentHashes[agent] = hash
-		}
+	if len(agentHashes) > 0 {
+		entry.AgentHashes = agentHashes
 	}
 	if opts.rename != "" {
 		entry.SkillName = skillFrontmatterName(root)

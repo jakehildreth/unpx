@@ -111,7 +111,8 @@ const (
 	mutexStale   = 5 * time.Second
 )
 
-var errMutexHeld = errors.New("another unpx process is running")
+// ErrMutexHeld reports an upstream mutex that remained held until timeout.
+var ErrMutexHeld = errors.New("another unpx process is running")
 
 // Acquire takes upstream's exclusive-create <path>.lock mutex.
 func Acquire(path string) (func(), error) {
@@ -140,7 +141,7 @@ func Acquire(path string) (func(), error) {
 			continue
 		}
 		if time.Now().After(deadline) {
-			return nil, errMutexHeld
+			return nil, ErrMutexHeld
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
