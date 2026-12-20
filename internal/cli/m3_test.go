@@ -51,7 +51,7 @@ func setupProjectWithSkill(t *testing.T) (proj string) {
 	if err := os.MkdirAll(upStore, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(upStore, "SKILL.md"), []byte("# web\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(upStore, "SKILL.md"), []byte("---\nname: web-design\ndescription: Web design\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
@@ -197,8 +197,7 @@ func TestRemoveUnknownName(t *testing.T) {
 	}
 }
 
-// TestListOutput verifies list shows unpx skills and marks upstream-managed
-// skills distinctly.
+// TestListOutput verifies list groups unpx and upstream tracking relationships.
 func TestListOutput(t *testing.T) {
 	setupProjectWithSkill(t)
 	var out, errOut bytes.Buffer
@@ -210,8 +209,8 @@ func TestListOutput(t *testing.T) {
 	if !strings.Contains(got, "pdf") {
 		t.Errorf("list missing unpx skill: %q", got)
 	}
-	if !strings.Contains(got, "web-design (managed by npx skills)") {
-		t.Errorf("list missing upstream marking: %q", got)
+	if !strings.Contains(got, "  npx\n    web-design") {
+		t.Errorf("list missing upstream group: %q", got)
 	}
 }
 
@@ -230,7 +229,7 @@ func TestListMissing(t *testing.T) {
 		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
 	}
 	got := out.String()
-	if !strings.Contains(got, "Missing (in the lock file, not on disk)") {
+	if !strings.Contains(got, "Missing: in the lock file, not on disk") {
 		t.Errorf("missing section absent: %q", got)
 	}
 	if !strings.Contains(got, "web-design") {
