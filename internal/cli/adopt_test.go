@@ -3147,6 +3147,12 @@ func TestAdoptCrashLeftDualTrackingRetry(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(replacement.backupPath, "SKILL.md"), []byte("---\nname: pdf\ndescription: Local\n---\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	currentLock, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedEntry := currentLock.Skills["pdf"]
+	replacement.metadata.Entry = &expectedEntry
 	metadata, err := json.Marshal(replacement.metadata)
 	if err != nil {
 		t.Fatal(err)

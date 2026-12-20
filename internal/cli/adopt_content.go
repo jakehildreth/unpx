@@ -4,31 +4,36 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"unpx/internal/fetch"
 	"unpx/internal/lock"
+	"unpx/internal/source"
 	"unpx/internal/uplock"
 )
 
 const adoptBackupDirName = ".unpx-adopt-backups"
 
 type adoptBackupMetadata struct {
-	SkillName     string `json:"skillName,omitempty"`
-	CanonicalPath string `json:"canonicalPath"`
-	LocalHash     string `json:"localHash"`
-	RemoteHash    string `json:"remoteHash"`
-	Source        string `json:"source,omitempty"`
-	SkillPath     string `json:"skillPath,omitempty"`
+	SkillName     string      `json:"skillName,omitempty"`
+	CanonicalPath string      `json:"canonicalPath"`
+	LocalHash     string      `json:"localHash"`
+	RemoteHash    string      `json:"remoteHash"`
+	Source        string      `json:"source,omitempty"`
+	SkillPath     string      `json:"skillPath,omitempty"`
+	Entry         *lock.Entry `json:"entry,omitempty"`
 }
 
 type adoptReplacement struct {
-	metadata     adoptBackupMetadata
-	backupPath   string
-	metadataPath string
-	stagedPath   string
+	metadata       adoptBackupMetadata
+	backupPath     string
+	quarantinePath string
+	metadataPath   string
+	stagedPath     string
 }
 
 type adoptRecoveryOutcome struct {
@@ -72,7 +77,7 @@ func adoptReplacementPaths(candidate *adoptCandidate, resolution adoptResolution
 			LocalHash: localHash, RemoteHash: resolution.Hash,
 			Source: resolution.Source, SkillPath: resolution.Path,
 		},
-		backupPath: backupPath, metadataPath: backupPath + ".json",
+		backupPath: backupPath, quarantinePath: backupPath + ".applied", metadataPath: backupPath + ".json",
 	}, nil
 }
 
@@ -86,6 +91,13 @@ func adoptPathIdentity(path string) string {
 		return filepath.Join(parent, filepath.Base(absolute))
 	}
 	return filepath.Clean(absolute)
+}
+
+func adoptLockEntriesEqual(a, b lock.Entry) bool {
+	return a.Source == b.Source && a.SourceURL == b.SourceURL && a.SourceType == b.SourceType &&
+		a.Ref == b.Ref && a.Commit == b.Commit && a.SkillPath == b.SkillPath && a.SkillName == b.SkillName &&
+		a.ComputedHash == b.ComputedHash && a.RemoteHash == b.RemoteHash && a.InstallMode == b.InstallMode &&
+		a.Mode == b.Mode && maps.Equal(a.AgentHashes, b.AgentHashes) && slices.Equal(a.Agents, b.Agents)
 }
 
 func adoptWholeFolderHash(value string) bool {
@@ -111,6 +123,12 @@ func discoverAdoptRecoveryPaths(global bool) (map[string]string, error) {
 		return nil, err
 	}
 	backupRoot := filepath.Join(store, adoptBackupDirName)
+	if err := validateAdoptBackupRoot(backupRoot); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return map[string]string{}, nil
+		}
+		return nil, err
+	}
 	entries, err := os.ReadDir(backupRoot)
 	if errors.Is(err, os.ErrNotExist) {
 		return map[string]string{}, nil
@@ -140,6 +158,9 @@ func discoverAdoptRecoveryPaths(global bool) (map[string]string, error) {
 func readAdoptReplacement(metadataPath string, global bool) (adoptReplacement, error) {
 	store, err := canonicalSkillsDir(global)
 	if err != nil {
+		return adoptReplacement{}, err
+	}
+	if err := validateAdoptBackupRoot(filepath.Join(store, adoptBackupDirName)); err != nil {
 		return adoptReplacement{}, err
 	}
 	info, err := os.Lstat(metadataPath)
@@ -177,16 +198,25 @@ func readAdoptReplacement(metadataPath string, global bool) (adoptReplacement, e
 	if adoptPathIdentity(metadataPath) != adoptPathIdentity(expectedMetadata) {
 		return adoptReplacement{}, errors.New("replacement metadata backup relationship is invalid")
 	}
+	if metadata.Entry != nil {
+		entry := *metadata.Entry
+		if entry.ComputedHash != metadata.RemoteHash || entry.RemoteHash != metadata.RemoteHash ||
+			entry.SourceType != string(source.TypeGitHub) || metadata.Source != "" && entry.Source != metadata.Source ||
+			metadata.SkillPath != "" && entry.SkillPath != metadata.SkillPath || entry.SkillName != "" && entry.SkillName != name {
+			return adoptReplacement{}, errors.New("replacement metadata ownership entry is inconsistent")
+		}
+	}
 	metadata.SkillName = name
 	metadata.CanonicalPath = canonical
-	return adoptReplacement{metadata: metadata, backupPath: backupPath, metadataPath: expectedMetadata}, nil
+	return adoptReplacement{metadata: metadata, backupPath: backupPath, quarantinePath: backupPath + ".applied", metadataPath: expectedMetadata}, nil
 }
 
-func applyAdoptReplacement(candidate *adoptCandidate, resolution adoptResolution, fetchOpts fetch.Options) (*adoptReplacement, *adoptError) {
+func applyAdoptReplacement(candidate *adoptCandidate, resolution adoptResolution, fetchOpts fetch.Options, expectedEntry lock.Entry) (*adoptReplacement, *adoptError) {
 	replacement, err := adoptReplacementPaths(candidate, resolution)
 	if err != nil {
 		return nil, adoptContentApplyError(candidate, err)
 	}
+	replacement.metadata.Entry = &expectedEntry
 	fetched, err := fetchSourceWithOptions(resolution.Source, fetchOpts)
 	if err != nil {
 		return nil, adoptContentStageError(candidate, err)
@@ -242,10 +272,22 @@ func applyAdoptReplacement(candidate *adoptCandidate, resolution adoptResolution
 		_ = adoptContentOps.removeAll(staged)
 		return nil, adoptContentApplyError(candidate, err)
 	}
-	if err := adoptContentOps.writeFile(replacement.metadataPath, metadata, 0o600); err != nil {
+	temporaryMetadata := replacement.metadataPath + ".tmp"
+	if err := adoptContentOps.writeFile(temporaryMetadata, metadata, 0o600); err != nil {
+		_ = adoptContentOps.removeAll(staged)
+		_ = adoptContentOps.removeAll(temporaryMetadata)
+		return nil, adoptContentApplyError(candidate, err)
+	}
+	if err := adoptContentOps.rename(temporaryMetadata, replacement.metadataPath); err != nil {
+		_ = adoptContentOps.removeAll(staged)
+		_ = adoptContentOps.removeAll(temporaryMetadata)
+		return nil, adoptContentApplyError(candidate, err)
+	}
+	currentHash, err = adoptContentHashAt(candidate.CanonicalPath)
+	if err != nil || currentHash != replacement.metadata.LocalHash {
 		_ = adoptContentOps.removeAll(staged)
 		_ = adoptContentOps.removeAll(replacement.metadataPath)
-		return nil, adoptContentApplyError(candidate, err)
+		return nil, adoptContentApplyError(candidate, errors.New("canonical content changed before replacement"))
 	}
 	if err := adoptContentOps.rename(replacement.metadata.CanonicalPath, replacement.backupPath); err != nil {
 		_ = adoptContentOps.removeAll(staged)
@@ -268,27 +310,33 @@ func applyAdoptReplacement(candidate *adoptCandidate, resolution adoptResolution
 	return &replacement, nil
 }
 
-func ensureAdoptBackupRoot(backupRoot string) error {
+func validateAdoptBackupRoot(backupRoot string) error {
 	info, err := os.Lstat(backupRoot)
-	if err == nil {
-		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
-			return errors.New("replacement backup root is not a real store directory")
-		}
-		return nil
+	if err != nil {
+		return err
 	}
-	if !errors.Is(err, os.ErrNotExist) {
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("replacement backup root is not a real store directory")
+	}
+	return nil
+}
+
+func ensureAdoptBackupRoot(backupRoot string) error {
+	if err := validateAdoptBackupRoot(backupRoot); err == nil {
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	return os.MkdirAll(backupRoot, 0o755)
 }
 
-func (r *adoptReplacement) rollback(candidate *adoptCandidate, resolution adoptResolution) *adoptError {
+func (r *adoptReplacement) restoreLocalContent(candidate *adoptCandidate, resolution adoptResolution) *adoptError {
 	currentHash, currentExists, err := adoptOptionalContentHash(r.metadata.CanonicalPath)
 	if err != nil {
 		return adoptContentRollbackError(candidate, resolution, "inspect canonical content", err,
 			adoptInconsistency{Code: "canonical-content", Message: "current canonical content could not be verified"})
 	}
-	_, backupExists, err := adoptOptionalContentHash(r.backupPath)
+	backupHash, backupExists, err := adoptOptionalContentHash(r.backupPath)
 	if err != nil {
 		return adoptContentRollbackError(candidate, resolution, "inspect replacement backup", err,
 			adoptInconsistency{Code: "replacement-backup", Message: "replacement backup could not be verified"})
@@ -302,14 +350,24 @@ func (r *adoptReplacement) rollback(candidate *adoptCandidate, resolution adoptR
 			return adoptContentRollbackError(candidate, resolution, "restore canonical content", errors.New("interrupted replacement backup is missing"),
 				adoptInconsistency{Code: "replacement-backup", Message: "local canonical backup is unavailable"})
 		}
-		backupHash, _, err := adoptOptionalContentHash(r.backupPath)
-		if err != nil || backupHash != r.metadata.LocalHash {
+		if backupHash != r.metadata.LocalHash {
 			return adoptContentRollbackError(candidate, resolution, "restore canonical content", errors.New("replacement backup does not match local content"),
 				adoptInconsistency{Code: "replacement-backup", Message: "local canonical backup could not be verified"})
 		}
 		if currentExists {
-			if err := adoptContentOps.removeAll(r.metadata.CanonicalPath); err != nil {
-				return adoptContentRollbackError(candidate, resolution, "remove applied canonical content", err,
+			currentHash, _, err = adoptOptionalContentHash(r.metadata.CanonicalPath)
+			if err != nil || currentHash != r.metadata.RemoteHash {
+				return adoptContentRollbackError(candidate, resolution, "quarantine applied canonical content", errors.New("canonical content changed before rollback"),
+					adoptInconsistency{Code: "canonical-content-changed", Message: "canonical content and the local backup remain"})
+			}
+			if _, err := os.Lstat(r.quarantinePath); err == nil {
+				return adoptContentRollbackError(candidate, resolution, "quarantine applied canonical content", errors.New("applied-content quarantine already exists"),
+					adoptInconsistency{Code: "applied-quarantine", Message: "an existing applied-content quarantine requires verification"})
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return adoptContentRollbackError(candidate, resolution, "quarantine applied canonical content", err)
+			}
+			if err := adoptContentOps.rename(r.metadata.CanonicalPath, r.quarantinePath); err != nil {
+				return adoptContentRollbackError(candidate, resolution, "quarantine applied canonical content", err,
 					adoptInconsistency{Code: "canonical-content", Message: "applied remote content remains"})
 			}
 		}
@@ -323,6 +381,13 @@ func (r *adoptReplacement) rollback(candidate *adoptCandidate, resolution adoptR
 		return adoptContentRollbackError(candidate, resolution, "verify restored canonical content", errors.New("restored canonical content does not match the local baseline"),
 			adoptInconsistency{Code: "canonical-content", Message: "local canonical content could not be verified"})
 	}
+	return nil
+}
+
+func (r *adoptReplacement) rollback(candidate *adoptCandidate, resolution adoptResolution) *adoptError {
+	if err := r.restoreLocalContent(candidate, resolution); err != nil {
+		return err
+	}
 	if err := r.cleanup(); err != nil {
 		return adoptContentRollbackError(candidate, resolution, "cleanup replacement backup", err,
 			adoptInconsistency{Code: "replacement-backup", Message: "recovery metadata or backup cleanup failed"})
@@ -331,7 +396,20 @@ func (r *adoptReplacement) rollback(candidate *adoptCandidate, resolution adoptR
 }
 
 func (r *adoptReplacement) cleanup() error {
+	if hash, exists, err := adoptOptionalContentHash(r.backupPath); err != nil {
+		return err
+	} else if exists && hash != r.metadata.LocalHash {
+		return errors.New("replacement backup does not match local content")
+	}
+	if hash, exists, err := adoptOptionalContentHash(r.quarantinePath); err != nil {
+		return err
+	} else if exists && hash != r.metadata.RemoteHash {
+		return errors.New("applied-content quarantine does not match remote content")
+	}
 	if err := adoptRemoveIfPresent(r.backupPath); err != nil {
+		return err
+	}
+	if err := adoptRemoveIfPresent(r.quarantinePath); err != nil {
 		return err
 	}
 	return adoptRemoveIfPresent(r.metadataPath)
@@ -398,6 +476,19 @@ func adoptContentRollbackError(candidate *adoptCandidate, resolution adoptResolu
 	}
 }
 
+func adoptRecoveryError(candidate *adoptCandidate, resolution adoptResolution, code, message, operation string, cause error, inconsistencies ...adoptInconsistency) *adoptError {
+	err := adoptContentRollbackError(candidate, resolution, operation, cause, inconsistencies...)
+	err.Code = code
+	err.Message = message
+	return err
+}
+
+func adoptRecoveryLockError(candidate *adoptCandidate, resolution adoptResolution, operation, lockName, action string, cause error, inconsistencies ...adoptInconsistency) *adoptError {
+	code := "lock-" + action + "-failed"
+	message := fmt.Sprintf("failed to %s %s lock for %q: %v", action, lockName, candidate.Selector(), cause)
+	return adoptRecoveryError(candidate, resolution, code, message, operation, cause, inconsistencies...)
+}
+
 func recoverAdoptBackup(candidate *adoptCandidate) (adoptRecoveryOutcome, *adoptError) {
 	initial, err := readAdoptReplacement(candidate.RecoveryPath, candidate.Global())
 	if err != nil {
@@ -407,33 +498,33 @@ func recoverAdoptBackup(candidate *adoptCandidate) (adoptRecoveryOutcome, *adopt
 	resolution := adoptResolution{Source: initial.metadata.Source, Path: initial.metadata.SkillPath, LocalHash: initial.metadata.LocalHash, Hash: initial.metadata.RemoteHash}
 	unpxPath, err := lockPath(candidate.Global())
 	if err != nil {
-		return adoptRecoveryOutcome{ownership: "unknown"}, adoptContentRollbackError(candidate, resolution, "acquire ownership locks", err)
+		return adoptRecoveryOutcome{ownership: "unknown"}, adoptRecoveryError(candidate, resolution, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "acquire ownership locks", err)
 	}
 	npxPath, err := adoptNpxLockPath(candidate.Global())
 	if err != nil {
-		return adoptRecoveryOutcome{ownership: "unknown"}, adoptContentRollbackError(candidate, resolution, "acquire ownership locks", err)
+		return adoptRecoveryOutcome{ownership: "unknown"}, adoptRecoveryError(candidate, resolution, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "acquire ownership locks", err)
 	}
 	if err := os.MkdirAll(filepath.Dir(unpxPath), 0o755); err != nil {
-		return adoptRecoveryOutcome{ownership: "unknown"}, adoptContentRollbackError(candidate, resolution, "acquire ownership locks", err)
+		return adoptRecoveryOutcome{ownership: "unknown"}, adoptRecoveryError(candidate, resolution, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "acquire ownership locks", err)
 	}
 	releaseUnpx, err := adoptLockAcquires.unpx(unpxPath)
 	if err != nil {
-		return adoptRecoveryOutcome{ownership: "unknown"}, adoptContentRollbackError(candidate, resolution, "acquire ownership locks", err)
+		return adoptRecoveryOutcome{ownership: "unknown"}, adoptRecoveryError(candidate, resolution, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "acquire ownership locks", err)
 	}
 	defer releaseUnpx()
 	releaseNpx, err := adoptLockAcquires.npx(npxPath)
 	if err != nil {
-		return adoptRecoveryOutcome{ownership: "unknown"}, adoptContentRollbackError(candidate, resolution, "acquire ownership locks", err)
+		return adoptRecoveryOutcome{ownership: "unknown"}, adoptRecoveryError(candidate, resolution, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "acquire ownership locks", err)
 	}
 	defer releaseNpx()
 	unpxLock, err := adoptLockReads.unpx(unpxPath)
 	if err != nil {
-		return adoptRecoveryOutcome{ownership: "unknown"}, adoptContentRollbackError(candidate, resolution, "read ownership locks", err,
+		return adoptRecoveryOutcome{ownership: "unknown"}, adoptRecoveryLockError(candidate, resolution, "read unpx lock", "unpx", "read", err,
 			adoptInconsistency{Code: "lock-read-failed", Message: err.Error()})
 	}
 	npxLock, err := adoptLockReads.npx(npxPath, candidate.Global())
 	if err != nil {
-		return adoptRecoveryOutcome{ownership: "unknown"}, adoptContentRollbackError(candidate, resolution, "read ownership locks", err,
+		return adoptRecoveryOutcome{ownership: "unknown"}, adoptRecoveryLockError(candidate, resolution, "read npx lock", "npx", "read", err,
 			adoptInconsistency{Code: "lock-read-failed", Message: err.Error()})
 	}
 	current, err := readAdoptReplacement(candidate.RecoveryPath, candidate.Global())
@@ -461,11 +552,20 @@ func recoverAdoptReplacementLocked(candidate *adoptCandidate, replacement adoptR
 	}
 	_, npxRecorded := npxLock.Skills[metadata.SkillName]
 	if npxRecorded && !unpxRecorded {
-		return fail("verify final ownership", errors.New("npx ownership record remains without unpx ownership"),
+		return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryError(candidate, resolution, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: npx ownership record remains without unpx ownership", candidate.Selector()), "verify final ownership", errors.New("npx ownership record remains without unpx ownership"),
 			adoptInconsistency{Code: "npx-record", Message: "npx ownership record remains; backup preserved"})
 	}
-	if unpxRecorded && (entry.RemoteHash != metadata.RemoteHash || entry.ComputedHash != metadata.RemoteHash) {
-		return fail("verify final ownership", errors.New("unpx ownership record does not match the interrupted replacement"),
+	expectedEntry := lock.Entry{
+		Source: metadata.Source, SourceType: string(source.TypeGitHub), SkillPath: metadata.SkillPath,
+		ComputedHash: metadata.RemoteHash, RemoteHash: metadata.RemoteHash, Mode: lock.ModeSymlink,
+	}
+	if metadata.Entry != nil {
+		expectedEntry = *metadata.Entry
+	}
+	if unpxRecorded && !adoptLockEntriesEqual(entry, expectedEntry) {
+		return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryError(candidate, resolution, "ownership-verification-failed",
+			fmt.Sprintf("failed to verify ownership for %q: unpx ownership record does not match the interrupted replacement", candidate.Selector()),
+			"verify final ownership", errors.New("unpx ownership record does not match the interrupted replacement"),
 			adoptInconsistency{Code: "unpx-record", Message: "unrecognized unpx ownership record remains"})
 	}
 	currentHash, currentExists, err := adoptOptionalContentHash(metadata.CanonicalPath)
@@ -489,33 +589,38 @@ func recoverAdoptReplacementLocked(candidate *adoptCandidate, replacement adoptR
 				observedNpx, readErr := adoptLockReads.npx(npxPath, candidate.Global())
 				if readErr != nil {
 					ownership = "unknown"
-					return fail("remove npx record", err,
+					return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryLockError(candidate, resolution, "read npx lock after failed write", "npx", "read", readErr,
 						adoptInconsistency{Code: "lock-read-failed", Message: "npx lock state could not be verified; backup preserved"})
 				}
+				ownership = "unchanged"
 				if _, remains := observedNpx.Skills[metadata.SkillName]; remains {
 					ownership = "dual-tracked"
-					return fail("remove npx record", err,
-						adoptInconsistency{Code: "npx-record", Message: "npx ownership record remains; backup preserved"})
 				}
+				return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryLockError(candidate, resolution, "remove npx record", "npx", "write", err,
+					adoptInconsistency{Code: "npx-record", Message: "npx ownership write failed; backup preserved"})
 			}
 			verifiedUnpx, unpxErr := adoptLockReads.unpx(unpxPath)
 			verifiedNpx, npxErr := adoptLockReads.npx(npxPath, candidate.Global())
 			if unpxErr != nil || npxErr != nil {
 				ownership = "unknown"
-				return fail("verify final ownership", errors.New("final locks could not be re-read"),
+				lockName, readErr := "unpx", unpxErr
+				if unpxErr == nil {
+					lockName, readErr = "npx", npxErr
+				}
+				return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryLockError(candidate, resolution, "verify final ownership locks", lockName, "read", readErr,
 					adoptInconsistency{Code: "lock-read-failed", Message: "final ownership locks could not be verified"})
 			}
 			verifiedEntry, unpxRemains := verifiedUnpx.Skills[metadata.SkillName]
 			_, npxRemains := verifiedNpx.Skills[metadata.SkillName]
-			if !unpxRemains || npxRemains || verifiedEntry.RemoteHash != metadata.RemoteHash || verifiedEntry.ComputedHash != metadata.RemoteHash {
+			if !unpxRemains || npxRemains || !adoptLockEntriesEqual(verifiedEntry, expectedEntry) {
 				ownership = "unknown"
-				return fail("verify final ownership", errors.New("final ownership records are inconsistent"),
+				return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryError(candidate, resolution, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: final ownership records are inconsistent", candidate.Selector()), "verify final ownership", errors.New("final ownership records are inconsistent"),
 					adoptInconsistency{Code: "ownership-record", Message: "final ownership records are inconsistent; backup preserved"})
 			}
 		}
 		finalHash, finalExists, finalErr := adoptOptionalContentHash(metadata.CanonicalPath)
 		if finalErr != nil || !finalExists || finalHash != metadata.RemoteHash {
-			return fail("verify final canonical content", errors.New("canonical content changed before backup cleanup"),
+			return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryError(candidate, resolution, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: canonical content changed before backup cleanup", candidate.Selector()), "verify final canonical content", errors.New("canonical content changed before backup cleanup"),
 				adoptInconsistency{Code: "canonical-content-changed", Message: "canonical content changed before backup cleanup; backup preserved"})
 		}
 		if err := replacement.cleanup(); err != nil {
@@ -534,26 +639,9 @@ func recoverAdoptReplacementLocked(candidate *adoptCandidate, replacement adoptR
 			return fail("restore canonical content", errors.New("interrupted replacement backup is missing"),
 				adoptInconsistency{Code: "replacement-backup", Message: "local canonical backup is unavailable"})
 		}
-		backupHash, _, err := adoptOptionalContentHash(replacement.backupPath)
-		if err != nil || backupHash != metadata.LocalHash {
-			return fail("restore canonical content", errors.New("replacement backup does not match local content"),
-				adoptInconsistency{Code: "replacement-backup", Message: "local canonical backup could not be verified"})
+		if err := replacement.restoreLocalContent(candidate, resolution); err != nil {
+			return adoptRecoveryOutcome{ownership: ownership}, err
 		}
-		if currentExists {
-			if err := adoptContentOps.removeAll(metadata.CanonicalPath); err != nil {
-				return fail("remove applied canonical content", err,
-					adoptInconsistency{Code: "canonical-content", Message: "applied remote content remains"})
-			}
-		}
-		if err := adoptContentOps.rename(replacement.backupPath, metadata.CanonicalPath); err != nil {
-			return fail("restore canonical content", err,
-				adoptInconsistency{Code: "canonical-content", Message: "local canonical content remains in the recovery backup"})
-		}
-	}
-	restoredHash, restoredExists, err := adoptOptionalContentHash(metadata.CanonicalPath)
-	if err != nil || !restoredExists || restoredHash != metadata.LocalHash {
-		return fail("verify restored canonical content", errors.New("restored canonical content does not match the local baseline"),
-			adoptInconsistency{Code: "canonical-content", Message: "local canonical content could not be verified"})
 	}
 	if unpxRecorded {
 		delete(unpxLock.Skills, metadata.SkillName)
@@ -561,11 +649,11 @@ func recoverAdoptReplacementLocked(candidate *adoptCandidate, replacement adoptR
 			observedUnpx, readErr := adoptLockReads.unpx(unpxPath)
 			if readErr != nil {
 				ownership = "unknown"
-				return fail("rollback unpx lock", err,
+				return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryLockError(candidate, resolution, "read unpx lock after failed rollback", "unpx", "read", readErr,
 					adoptInconsistency{Code: "lock-read-failed", Message: "unpx lock state could not be verified after rollback"})
 			}
 			if _, remains := observedUnpx.Skills[metadata.SkillName]; remains {
-				return fail("rollback unpx lock", err,
+				return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryError(candidate, resolution, "ownership-rollback-failed", fmt.Sprintf("ownership rollback failed for %q: %v", candidate.Selector(), err), "rollback unpx lock", err,
 					adoptInconsistency{Code: "unpx-record", Message: "unpx ownership record remains after local content restoration"})
 			}
 			ownership = "unchanged"
@@ -574,19 +662,23 @@ func recoverAdoptReplacementLocked(candidate *adoptCandidate, replacement adoptR
 	verifiedUnpx, unpxErr := adoptLockReads.unpx(unpxPath)
 	verifiedNpx, npxErr := adoptLockReads.npx(npxPath, candidate.Global())
 	if unpxErr != nil || npxErr != nil {
-		return fail("verify final ownership", errors.New("final locks could not be re-read"),
+		lockName, readErr := "unpx", unpxErr
+		if unpxErr == nil {
+			lockName, readErr = "npx", npxErr
+		}
+		return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryLockError(candidate, resolution, "verify final ownership locks", lockName, "read", readErr,
 			adoptInconsistency{Code: "lock-read-failed", Message: "final ownership locks could not be verified"})
 	}
 	_, unpxRemains := verifiedUnpx.Skills[metadata.SkillName]
 	_, npxRemains := verifiedNpx.Skills[metadata.SkillName]
 	if unpxRemains || npxRemains {
-		return fail("verify final ownership", errors.New("ownership records remain after local content restoration"),
+		return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryError(candidate, resolution, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: ownership records remain after local content restoration", candidate.Selector()), "verify final ownership", errors.New("ownership records remain after local content restoration"),
 			adoptInconsistency{Code: "ownership-record", Message: "ownership records remain after local content restoration"})
 	}
 	ownership = "unchanged"
 	finalHash, finalExists, finalErr := adoptOptionalContentHash(metadata.CanonicalPath)
 	if finalErr != nil || !finalExists || finalHash != metadata.LocalHash {
-		return fail("verify final canonical content", errors.New("restored canonical content changed before backup cleanup"),
+		return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryError(candidate, resolution, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: restored canonical content changed before backup cleanup", candidate.Selector()), "verify final canonical content", errors.New("restored canonical content changed before backup cleanup"),
 			adoptInconsistency{Code: "canonical-content-changed", Message: "restored canonical content changed before backup cleanup; backup preserved"})
 	}
 	if err := replacement.cleanup(); err != nil {

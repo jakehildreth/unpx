@@ -414,11 +414,11 @@ func TestAdoptContentRemovalFailureReportsDetailsAndRetries(t *testing.T) {
 		}
 		return lock.Write(path, file)
 	}
-	adoptContentOps.removeAll = func(path string) error {
-		if adoptPathIdentity(path) == adoptPathIdentity(canonical) {
+	adoptContentOps.rename = func(oldPath, newPath string) error {
+		if adoptPathIdentity(oldPath) == adoptPathIdentity(canonical) && strings.HasSuffix(newPath, ".applied") {
 			return errors.New("injected content removal failure")
 		}
-		return os.RemoveAll(path)
+		return os.Rename(oldPath, newPath)
 	}
 	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
 	var out, errOut bytes.Buffer
@@ -427,7 +427,7 @@ func TestAdoptContentRemovalFailureReportsDetailsAndRetries(t *testing.T) {
 	}
 	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
 	result := envelope.Results[0]
-	if result.Error.Code != "content-rollback-failed" || result.Error.Details["operation"] != "remove applied canonical content" {
+	if result.Error.Code != "content-rollback-failed" || result.Error.Details["operation"] != "quarantine applied canonical content" {
 		t.Fatalf("content removal failure = %+v", result)
 	}
 	rawInconsistencies, err := json.Marshal(result.Error.Details["inconsistencies"])
@@ -438,7 +438,7 @@ func TestAdoptContentRemovalFailureReportsDetailsAndRetries(t *testing.T) {
 	if err := json.Unmarshal(rawInconsistencies, &inconsistencies); err != nil || len(inconsistencies) == 0 {
 		t.Fatalf("content removal inconsistencies = %#v", result.Error.Details["inconsistencies"])
 	}
-	adoptContentOps.removeAll = os.RemoveAll
+	adoptContentOps.rename = os.Rename
 	out.Reset()
 	errOut.Reset()
 	if code := Main(args, &out, &errOut); code != ExitOK {
@@ -466,11 +466,11 @@ func TestAdoptContentRollbackTextPrintsRemainingInconsistency(t *testing.T) {
 		}
 		return lock.Write(path, file)
 	}
-	adoptContentOps.removeAll = func(path string) error {
-		if adoptPathIdentity(path) == adoptPathIdentity(canonical) {
+	adoptContentOps.rename = func(oldPath, newPath string) error {
+		if adoptPathIdentity(oldPath) == adoptPathIdentity(canonical) && strings.HasSuffix(newPath, ".applied") {
 			return errors.New("injected content removal failure")
 		}
-		return os.RemoveAll(path)
+		return os.Rename(oldPath, newPath)
 	}
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"adopt", "pdf", "-p", "-y", "--content", "pdf=replace"}, &out, &errOut); code != ExitError {

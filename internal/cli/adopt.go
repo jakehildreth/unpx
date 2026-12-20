@@ -286,6 +286,18 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 	if inputErr != nil {
 		return finishAdoptUsage(opts.json, inputErr, out, errOut)
 	}
+	for _, candidate := range selected {
+		if candidate.RecoveryPath == "" {
+			continue
+		}
+		key := candidate.Name
+		if _, ok := opts.contents[key]; !ok {
+			key = candidate.Selector()
+		}
+		if decision, assigned := opts.contents[key]; assigned && decision != "replace" {
+			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--content %s is not applicable to interrupted replacement for %q", decision, key), nil), out, errOut)
+		}
+	}
 
 	prepared := make(map[string]adoptPrepared)
 	for _, candidate := range selected {
@@ -1280,7 +1292,7 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 	var replacement *adoptReplacement
 	if item.resolution.Action == "replace" {
 		var adoptErr *adoptError
-		replacement, adoptErr = applyAdoptReplacement(candidate, item.resolution, item.fetchOpts)
+		replacement, adoptErr = applyAdoptReplacement(candidate, item.resolution, item.fetchOpts, item.entry)
 		if adoptErr != nil {
 			if len(adoptErr.Details) == 0 {
 				adoptErr.Details = adoptSourceDetails(lock.Entry{Source: item.resolution.Source, SkillPath: item.resolution.Path})
@@ -1324,8 +1336,19 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: %v", candidate.Selector(), err), "unknown", nil)
 		return
 	}
-	if _, recorded := observed.Skills[candidate.Name]; !recorded {
+	observedEntry, recorded := observed.Skills[candidate.Name]
+	if !recorded {
 		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: unpx record is missing after write", candidate.Selector()), "unknown", nil)
+		return
+	}
+	if !adoptLockEntriesEqual(observedEntry, item.entry) {
+		if rollbackErr := rollbackAdoptedUntracked(candidate, unpxPath, observed, replacement, item.resolution); rollbackErr != nil {
+			result.Status = "failed"
+			result.OwnershipResult = new(adoptRollbackOwnership(rollbackErr))
+			result.Error = rollbackErr
+			return
+		}
+		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: unpx record does not match the adopted ownership", candidate.Selector()), "rolled-back", adoptTransferDetails("verify unpx record", nil))
 		return
 	}
 	if replacement != nil {
@@ -1363,10 +1386,20 @@ func adoptRollbackOwnership(err *adoptError) string {
 func rollbackAdoptedUntracked(candidate *adoptCandidate, unpxPath string, observed *lock.File, replacement *adoptReplacement, resolution adoptResolution) *adoptError {
 	delete(observed.Skills, candidate.Name)
 	if err := adoptLockWrites.unpx(unpxPath, observed); err != nil {
-		return &adoptError{
-			Code:    "ownership-rollback-failed",
-			Message: fmt.Sprintf("ownership rollback failed for %q: %v", candidate.Selector(), err),
-			Details: map[string]any{"operation": "rollback unpx lock", "inconsistencies": []adoptInconsistency{{Code: "unpx-record", Message: "unpx ownership record remains"}}},
+		verified, readErr := adoptLockReads.unpx(unpxPath)
+		if readErr != nil {
+			return &adoptError{
+				Code:    "lock-read-failed",
+				Message: fmt.Sprintf("failed to read unpx lock for %q: %v", candidate.Selector(), readErr),
+				Details: map[string]any{"operation": "read unpx lock after failed rollback", "inconsistencies": []adoptInconsistency{{Code: "lock-read-failed", Message: "unpx lock state could not be verified after rollback"}}},
+			}
+		}
+		if _, remains := verified.Skills[candidate.Name]; remains {
+			return &adoptError{
+				Code:    "ownership-rollback-failed",
+				Message: fmt.Sprintf("ownership rollback failed for %q: %v", candidate.Selector(), err),
+				Details: map[string]any{"operation": "rollback unpx lock", "inconsistencies": []adoptInconsistency{{Code: "unpx-record", Message: "unpx ownership record remains"}}},
+			}
 		}
 	}
 	if replacement != nil {
