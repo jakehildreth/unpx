@@ -218,8 +218,8 @@ Every mutating command acquires a lockfile (`<lock>.lock`) with a **non-blocking
 
 `add` performs: fetch → extract to a temp dir inside the store → **rename into place** (the store folder never exists half-extracted) → create links → **write the lock entry last**.
 
-- No rollback machinery. The lock is the source of truth; anything on disk not in the lock is a stray.
-- `check` removes store folders and links that unpx made but never locked.
+- No rollback machinery. The lock is the source of truth for owned installations.
+- `check` removes only `.staging-*` artifacts with unpx's sibling interrupted-copy marker and no valid skill, then repairs owned links and junctions. Metadata stays outside the copied skill namespace. Valid, upstream-owned, and unmarked staging-named content is preserved. Valid Canonical Untracked Skills are adoptable user content, never strays.
 - The ownership prompt detects folders that look unpx-made and says "possibly left by an interrupted unpx install. Delete it?"
 
 ---
@@ -252,7 +252,7 @@ Full per-command flag inventory (upstream at the pinned commit):
 
 - `add`: `-g/--global`, `-y/--yes`, `-l/--list`, `--all`, `-a/--agent`, `-s/--skill`, `--metadata`, `--full-depth`, `--json`, `--copy`, `--subagent`, `--rename`
 - `remove`: `-g`, `-y`, `--all`, `-s/--skill`, `-a/--agent`
-- `update` / `check`: `-g`, `-p/--project`, `-y`
+- `update` / `check`: `-g`, `-p/--project`, `-y`; `update` also accepts repeatable `--content <skill>=<replace|preserve>` with optional `global:` or `project:` key qualification
 - `find`: `--owner`
 - `list`: `-g`, `--json`, `-a/--agent`
 - `use`: `-h`, `--full-depth`, `-s/--skill`, `-a/--agent`
@@ -356,8 +356,10 @@ Work through the milestones in order. Each milestone ends on its completion crit
 **Done when:** the parity table is complete for these commands and tested.
 
 ### M4. `update` (`upgrade`), `check`
-- Update detection uses the tree-SHA folder hash (global) and `computedHash` drift (project), matching upstream.
-- `check` finds broken links (junctions or symlinks whose target is missing) and repairs them; removes unpx-made strays (Failure Atomicity). The project-scope case matters most: a moved project folder breaks absolute Windows junctions.
+- Update detection compares current canonical and fetched remote content with independent `computedHash` and `remoteHash` baselines. It distinguishes current, remote-update, local-drift, content-conflict, and unresolved-baseline states. Local sources use local-drift semantics without a remote update.
+- Routine update installs remote updates only when canonical content matches its local baseline. Preserved-local remote updates and local drift require explicit keyed or interactive replace/preserve resolutions; ordinary `-y` supplies no content decision. Replacement converges both baselines on remote content; preservation acknowledges current local and fetched remote hashes without changing canonical files. Canonical content is rehashed and reclassified before acknowledgment and again after staging immediately before deletion; concurrent edits block replacement, while preservation acknowledges the fresh hash. Explicit replace restores an initially missing remote-backed canonical skill only while its path remains physically absent; reappearance, including a dangling canonical or nested symlink, requires a fresh decision.
+- Unresolved legacy baselines reconcile lazily only for selected update/check entries. Equal current canonical and remote content establishes both baselines; differences require resolution; unavailable content fails loudly. Check may write reconciled metadata but never changes canonical content.
+- `check` finds broken links (junctions or symlinks whose target is missing) and repairs them. It removes only staging artifacts with positive unpx ownership evidence and verified incomplete state; valid, upstream-owned, and unmarked staging-named content survives. Every valid Canonical Untracked Skill is preserved. The project-scope case matters most: a moved project folder breaks absolute Windows junctions.
 
 **Done when:** the parity table is complete, and a test moves a project folder and shows that `check` repairs the links (must pass on the Windows runner).
 
