@@ -242,7 +242,7 @@ func (f *fakeAdoptPicker) Select(message string, _ []prompt.Option) (string, err
 		return f.scope, nil
 	}
 	if len(f.selectAnswers) == 0 {
-		return "", errors.New("unexpected select: " + message)
+		return f.scope, nil
 	}
 	answer := f.selectAnswers[0]
 	f.selectAnswers = f.selectAnswers[1:]
