@@ -10,6 +10,10 @@ BeforeAll {
         <#
         .SYNOPSIS
             Captures read-only fingerprints of real user state protected by the suite.
+        .PARAMETER HomeDirectory
+            Base home directory containing the shell profiles to fingerprint.
+        .PARAMETER DefaultInstallPath
+            Optional installation path override for synthetic guard tests.
         .OUTPUTS
             PSCustomObject containing profile, default-installation, and user-PATH state.
         #>
