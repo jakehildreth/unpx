@@ -297,6 +297,20 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 		if decision, assigned := opts.contents[key]; assigned && decision != "replace" {
 			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--content %s is not applicable to interrupted replacement for %q", decision, key), nil), out, errOut)
 		}
+		sourceKey := candidate.Name
+		if _, ok := opts.sources[sourceKey]; !ok {
+			sourceKey = candidate.Selector()
+		}
+		if _, assigned := opts.sources[sourceKey]; assigned {
+			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--source is not applicable to interrupted replacement for %q", sourceKey), nil), out, errOut)
+		}
+		pathKey := candidate.Name
+		if _, ok := opts.paths[pathKey]; !ok {
+			pathKey = candidate.Selector()
+		}
+		if _, assigned := opts.paths[pathKey]; assigned {
+			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--path is not applicable to interrupted replacement for %q", pathKey), nil), out, errOut)
+		}
 	}
 
 	prepared := make(map[string]adoptPrepared)
@@ -796,6 +810,9 @@ func prepareAdoptRecovery(candidate *adoptCandidate, envelope *adoptEnvelope, pr
 	entry := lock.Entry{
 		Source: metadata.Source, SourceType: string(source.TypeGitHub), SkillPath: metadata.SkillPath,
 		ComputedHash: metadata.RemoteHash, RemoteHash: metadata.RemoteHash, Mode: lock.ModeSymlink,
+	}
+	if metadata.Entry != nil {
+		entry = *metadata.Entry
 	}
 	prepared[candidate.Selector()] = adoptPrepared{candidate: candidate, entry: entry, canonicalHash: metadata.LocalHash, resolution: resolution, fetchOpts: fetchOpts}
 	result.adoptPlanEntry = base
@@ -1363,7 +1380,7 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: canonical content does not match the adopted baseline", candidate.Selector()), "rolled-back", adoptTransferDetails("verify canonical content", nil))
 			return
 		}
-		if err := replacement.cleanup(); err != nil {
+		if err := replacement.cleanup(item.entry.ComputedHash); err != nil {
 			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: backup cleanup failed: %v", candidate.Selector(), err), "recorded", nil)
 			return
 		}
@@ -1378,6 +1395,8 @@ func adoptRollbackOwnership(err *adoptError) string {
 		return "recorded"
 	case "content-rollback-failed":
 		return "unchanged"
+	case "lock-read-failed":
+		return "unknown"
 	default:
 		return "rolled-back"
 	}

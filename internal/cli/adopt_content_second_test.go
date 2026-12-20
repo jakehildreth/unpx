@@ -103,18 +103,19 @@ func TestAdoptReplacementMetadataCreationIsAtomicAndRetryable(t *testing.T) {
 	original := adoptContentOps
 	t.Cleanup(func() { adoptContentOps = original })
 	calls := 0
-	adoptContentOps.writeFile = func(path string, data []byte, mode os.FileMode) error {
+	adoptContentOps.writeDescriptor = func(file *os.File, data []byte) error {
 		calls++
 		if calls == 1 {
-			if filepath.Ext(path) != ".tmp" {
-				t.Errorf("metadata write path = %q, want same-directory temporary file", path)
+			if filepath.Ext(file.Name()) != ".tmp" {
+				t.Errorf("metadata write path = %q, want same-directory temporary file", file.Name())
 			}
-			if err := os.WriteFile(path, data[:len(data)/2], mode); err != nil {
+			if _, err := file.Write(data[:len(data)/2]); err != nil {
 				t.Fatal(err)
 			}
 			return errors.New("interrupted metadata creation")
 		}
-		return os.WriteFile(path, data, mode)
+		_, err := file.Write(data)
+		return err
 	}
 	var out, errOut bytes.Buffer
 	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
@@ -287,11 +288,12 @@ func TestAdoptReplacementRechecksCanonicalDuringMetadataWrite(t *testing.T) {
 	canonical := filepath.Join(project, ".agents", "skills", "pdf")
 	original := adoptContentOps
 	t.Cleanup(func() { adoptContentOps = original })
-	adoptContentOps.writeFile = func(path string, data []byte, mode os.FileMode) error {
+	adoptContentOps.writeDescriptor = func(file *os.File, data []byte) error {
 		if err := os.WriteFile(filepath.Join(canonical, "SKILL.md"), []byte("edited during metadata write"), 0o644); err != nil {
 			t.Fatal(err)
 		}
-		return os.WriteFile(path, data, mode)
+		_, err := file.Write(data)
+		return err
 	}
 	var out, errOut bytes.Buffer
 	if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}, &out, &errOut); code != ExitError {
