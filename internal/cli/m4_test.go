@@ -814,6 +814,59 @@ func TestReinstallSkillGuardsCanonicalAfterStaging(t *testing.T) {
 	}
 }
 
+func TestReinstallSkillPreservesDanglingLinksAfterStaging(t *testing.T) {
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	for _, nested := range []bool{false, true} {
+		name := "dangling canonical symlink"
+		if nested {
+			name = "dangling symlink inside canonical directory"
+		}
+		t.Run(name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			storeDir := filepath.Join(proj, ".agents", "skills")
+			canonicalDir := filepath.Join(storeDir, "pdf")
+			if err := os.RemoveAll(canonicalDir); err != nil {
+				t.Fatal(err)
+			}
+			lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetchedRoot := t.TempDir()
+			if err := os.WriteFile(filepath.Join(fetchedRoot, "SKILL.md"), []byte(changed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			work := updateWork{
+				name: "pdf", entry: lk.Skills["pdf"], resolution: "replace",
+				inspection: &updateInspection{
+					state: updateContentConflict, remoteHash: hashUpdateContent(t, changed),
+					fetchedRoot: fetchedRoot, canonicalAbsent: true,
+				},
+			}
+			reappearedPath := canonicalDir
+			_, err = reinstallSkill(&work, storeDir, false, func() error {
+				if nested {
+					if err := os.MkdirAll(canonicalDir, 0o755); err != nil {
+						return err
+					}
+					reappearedPath = filepath.Join(canonicalDir, "reference.md")
+				}
+				return os.Symlink("missing-target", reappearedPath)
+			})
+			if err == nil {
+				t.Fatal("replacement deleted a reappeared dangling symlink")
+			}
+			info, err := os.Lstat(reappearedPath)
+			if err != nil {
+				t.Fatalf("reappeared content did not survive: %v", err)
+			}
+			if info.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("reappeared path mode = %v, want symlink", info.Mode())
+			}
+		})
+	}
+}
+
 func TestUpdateReplaceRestoresMissingCanonical(t *testing.T) {
 	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
 	canonicalDir := filepath.Join(proj, ".agents", "skills", "pdf")

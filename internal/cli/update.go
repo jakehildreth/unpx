@@ -525,29 +525,37 @@ func guardUpdateWork(work *updateWork, storeDir, action string) error {
 // refreshUpdateWork rehashes and reclassifies canonical content before an
 // acknowledgment and again after staging immediately before replacement.
 func refreshUpdateWork(work *updateWork, storeDir string) (bool, error) {
-	currentHash, err := hashCanonicalSkill(storeDir, work.name)
+	currentHash, hashErr := hashCanonicalSkill(storeDir, work.name)
+	_, lstatErr := os.Lstat(filepath.Join(storeDir, work.name))
+	physicallyAbsent := errors.Is(lstatErr, os.ErrNotExist)
+	if lstatErr != nil && !physicallyAbsent {
+		return false, fmt.Errorf("inspect canonical path: %w", lstatErr)
+	}
+	if hashErr != nil && !errors.Is(hashErr, os.ErrNotExist) {
+		return false, fmt.Errorf("rehash canonical content: %w", hashErr)
+	}
 	inspection := work.inspection
-	if errors.Is(err, os.ErrNotExist) {
+	if physicallyAbsent {
 		if work.resolution == "preserve" {
-			return false, fmt.Errorf("canonical content is unavailable: %w", err)
+			return false, fmt.Errorf("canonical content is unavailable: %w", os.ErrNotExist)
 		}
 		if inspection.canonicalAbsent && work.resolution == "replace" {
 			return false, nil
 		}
 		if inspection.canonicalAbsent {
-			return false, fmt.Errorf("canonical content is unavailable: %w", err)
+			return false, fmt.Errorf("canonical content is unavailable: %w", os.ErrNotExist)
 		}
 		inspection.canonicalAbsent = true
 		inspection.currentHash = ""
 		if work.entry.SourceType == string(source.TypeLocal) {
 			classifyLocalContent(work.entry, inspection)
 		} else {
-			classifyRemoteContent(work.entry, inspection, err)
+			classifyRemoteContent(work.entry, inspection, os.ErrNotExist)
 		}
 		return true, nil
 	}
-	if err != nil {
-		return false, fmt.Errorf("rehash canonical content: %w", err)
+	if hashErr != nil {
+		return false, fmt.Errorf("rehash canonical content: %w", hashErr)
 	}
 	if currentHash == inspection.currentHash && !inspection.canonicalAbsent {
 		return false, nil
@@ -621,7 +629,8 @@ func inspectSkillForUpdate(name string, entry lock.Entry, storeDir string) (*upd
 	inspection := &updateInspection{state: updateCurrent}
 	currentHash, currentErr := hashCanonicalSkill(storeDir, name)
 	inspection.currentHash = currentHash
-	inspection.canonicalAbsent = errors.Is(currentErr, os.ErrNotExist)
+	_, lstatErr := os.Lstat(filepath.Join(storeDir, name))
+	inspection.canonicalAbsent = errors.Is(lstatErr, os.ErrNotExist)
 
 	if entry.SourceType == string(source.TypeLocal) {
 		if currentErr != nil {

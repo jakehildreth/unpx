@@ -137,8 +137,9 @@ Behavior notes:
   content is rehashed and reclassified before acknowledgment and again after
   staging immediately before deletion; concurrent edits block replacement,
   and preserve uses the fresh hash. Explicit replace restores an initially
-  missing remote-backed canonical skill only while it remains absent;
-  reappearance requires a fresh decision.
+  missing remote-backed canonical skill only while its path remains
+  physically absent; reappearance, including a dangling canonical or nested
+  symlink, requires a fresh decision.
 - **Legacy reconciliation:** selected unresolved entries establish baselines
   automatically only when current canonical and remote content match.
   Differences require resolution; unavailable content fails loudly. Check may
