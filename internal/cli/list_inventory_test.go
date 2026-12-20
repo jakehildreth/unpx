@@ -649,9 +649,10 @@ func TestListMetadataSanitization(t *testing.T) {
 			if code := Main([]string{"list"}, &textOut, &textErr); code != ExitOK {
 				t.Fatalf("text exit = %d, stderr = %q", code, textErr.String())
 			}
+			wantPath := "." + string(os.PathSeparator) + filepath.Join(".agents", "skills", "candidate")
 			wantText := "Tracked: in the lock file, on disk\n" +
 				"  unpx\n" +
-				fmt.Sprintf("    %s  ./.agents/skills/candidate\n", tt.wantName)
+				fmt.Sprintf("    %s  %s\n", tt.wantName, wantPath)
 			if textOut.String() != wantText {
 				t.Errorf("unsafe or multiline text\n--- got ---\n%q\n--- want ---\n%q", textOut.String(), wantText)
 			}
