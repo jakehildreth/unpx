@@ -536,3 +536,137 @@ func TestListCaseTieOrderingDeterministic(t *testing.T) {
 		}
 	}
 }
+
+func TestListLeadingSeparatorCorrelation(t *testing.T) {
+	tests := []struct {
+		name   string
+		global bool
+	}{
+		{name: "project"},
+		{name: "global", global: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			cwd := root
+			lockPath := filepath.Join(root, "unpx-lock.json")
+			if tt.global {
+				t.Setenv("HOME", root)
+				t.Setenv("USERPROFILE", root)
+				state := filepath.Join(root, "xdg")
+				t.Setenv("XDG_STATE_HOME", state)
+				cwd = t.TempDir()
+				lockPath = filepath.Join(state, "unpx", ".unpx-lock.json")
+			}
+			store := filepath.Join(root, ".agents", "skills", "separator")
+			if err := os.MkdirAll(store, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			content := "---\nname: -コード\ndescription: Leading separator\n---\n"
+			if err := os.WriteFile(filepath.Join(store, "SKILL.md"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			lockBody := `{"version":1,"skills":{"コード":{"source":"acme/unicode","sourceType":"github"}}}`
+			if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(lockPath, []byte(lockBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			oldWD, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chdir(cwd); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+			args := []string{"list", "--json"}
+			if tt.global {
+				args = append(args, "--global")
+			}
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0]["name"] != "-コード" || rows[0]["managedBy"] != "unpx" {
+				t.Errorf("rows = %s, want one tracked relationship", out.String())
+			}
+		})
+	}
+}
+
+func TestListMetadataSanitization(t *testing.T) {
+	tests := []struct {
+		name     string
+		yamlName string
+		lockKey  string
+		wantName string
+	}{
+		{
+			name:     "YAML escaped newline",
+			yamlName: `"line1\nline2"`,
+			lockKey:  "line1 line2",
+			wantName: "line1 line2",
+		},
+		{
+			name:     "ANSI escape sequences",
+			yamlName: `"safe\e[31m-red\e[0m"`,
+			lockKey:  "safe-red",
+			wantName: "safe-red",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := filepath.Join(root, ".agents", "skills", "candidate")
+			if err := os.MkdirAll(store, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			content := fmt.Sprintf("---\nname: %s\ndescription: Valid\n---\n", tt.yamlName)
+			if err := os.WriteFile(filepath.Join(store, "SKILL.md"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			lockBody := fmt.Sprintf(`{"version":1,"skills":{%q:{"source":"acme/metadata","sourceType":"github"}}}`, tt.lockKey)
+			if err := os.WriteFile(filepath.Join(root, "unpx-lock.json"), []byte(lockBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			oldWD, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chdir(root); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+			var textOut, textErr bytes.Buffer
+			if code := Main([]string{"list"}, &textOut, &textErr); code != ExitOK {
+				t.Fatalf("text exit = %d, stderr = %q", code, textErr.String())
+			}
+			wantText := "Tracked: in the lock file, on disk\n" +
+				"  unpx\n" +
+				fmt.Sprintf("    %s  ./.agents/skills/candidate\n", tt.wantName)
+			if textOut.String() != wantText {
+				t.Errorf("unsafe or multiline text\n--- got ---\n%q\n--- want ---\n%q", textOut.String(), wantText)
+			}
+
+			var jsonOut, jsonErr bytes.Buffer
+			if code := Main([]string{"list", "--json"}, &jsonOut, &jsonErr); code != ExitOK {
+				t.Fatalf("json exit = %d, stderr = %q", code, jsonErr.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(jsonOut.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 || rows[0]["name"] != tt.wantName || rows[0]["managedBy"] != "unpx" {
+				t.Errorf("rows = %s, want sanitized tracked name %q", jsonOut.String(), tt.wantName)
+			}
+		})
+	}
+}

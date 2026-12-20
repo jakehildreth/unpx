@@ -311,11 +311,113 @@ func parseListSkillDefinition(raw string) (string, bool) {
 	}
 	name, nameOK := fields["name"].(string)
 	description, descriptionOK := fields["description"].(string)
-	name = strings.TrimSpace(name)
-	if !nameOK || !descriptionOK || name == "" || strings.TrimSpace(description) == "" {
+	name = sanitizeListMetadata(name)
+	description = sanitizeListMetadata(description)
+	if !nameOK || !descriptionOK || name == "" || description == "" {
 		return "", false
 	}
 	return name, true
+}
+
+// sanitizeListMetadata ports upstream display sanitization: strip terminal
+// escapes and controls, collapse CR/LF runs, then trim surrounding whitespace.
+func sanitizeListMetadata(value string) string {
+	value = stripListTerminalEscapes(value)
+	var cleaned strings.Builder
+	lineBreak := false
+	for _, r := range value {
+		if r == '\r' || r == '\n' {
+			if !lineBreak {
+				cleaned.WriteByte(' ')
+			}
+			lineBreak = true
+			continue
+		}
+		cleaned.WriteRune(r)
+		lineBreak = false
+	}
+	return strings.TrimSpace(cleaned.String())
+}
+
+// stripListTerminalEscapes removes CSI, OSC, DCS, PM, APC, two-byte escape,
+// and C0/DEL/C1 control sequences while preserving tabs and line feeds.
+func stripListTerminalEscapes(value string) string {
+	input := []rune(value)
+	output := make([]rune, 0, len(input))
+	for i := 0; i < len(input); {
+		current := input[i]
+		if current == 0x1b {
+			if i+1 >= len(input) {
+				i++
+				continue
+			}
+			next := input[i+1]
+			switch next {
+			case ']':
+				start := i + 2
+				end := -1
+				for j := start; j < len(input); j++ {
+					if input[j] == '\a' {
+						end = j + 1
+						break
+					}
+					if input[j] == 0x1b && j+1 < len(input) && input[j+1] == '\\' {
+						end = j + 2
+						break
+					}
+				}
+				if end >= 0 {
+					i = end
+				} else {
+					i = start
+				}
+				continue
+			case 'P', '^', '_':
+				start := i + 2
+				end := -1
+				for j := start; j+1 < len(input); j++ {
+					if input[j] == 0x1b && input[j+1] == '\\' {
+						end = j + 2
+						break
+					}
+				}
+				if end >= 0 {
+					i = end
+				} else {
+					i = start
+				}
+				continue
+			case '[':
+				j := i + 2
+				for j < len(input) && input[j] >= 0x30 && input[j] <= 0x3f {
+					j++
+				}
+				for j < len(input) && input[j] >= 0x20 && input[j] <= 0x2f {
+					j++
+				}
+				if j < len(input) && input[j] >= 0x40 && input[j] <= 0x7e {
+					i = j + 1
+				} else {
+					i += 2
+				}
+				continue
+			default:
+				if next >= 0x20 && next <= 0x7e {
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+		}
+		if current <= 0x1f && current != '\t' && current != '\n' || current >= 0x7f && current <= 0x9f {
+			i++
+			continue
+		}
+		output = append(output, current)
+		i++
+	}
+	return string(output)
 }
 
 // listFrontmatterBody ports upstream frontmatterOffset and delimiter matching
@@ -418,7 +520,7 @@ func normalizeListSkillIdentity(name string) string {
 		cleaned.WriteRune(r)
 		afterSeparator = r == '-'
 	}
-	result := strings.TrimRight(cleaned.String(), "-")
+	result := strings.Trim(cleaned.String(), "-")
 	if result == "" {
 		result = sanitized
 	}
