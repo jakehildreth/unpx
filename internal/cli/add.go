@@ -244,7 +244,7 @@ func fetchSourceWithOptions(input string, opts fetch.Options) (*fetchedSource, e
 	case source.TypeDownload:
 		res, err := fetch.Download(src.URL, opts)
 		if errors.Is(err, fetch.ErrGitNotSupported) {
-			return nil, fmt.Errorf("%w: %v", errSourceUnsupported, err)
+			return nil, fmt.Errorf("%w: %w", errSourceUnsupported, err)
 		}
 		if err != nil {
 			return nil, err
@@ -256,6 +256,9 @@ func fetchSourceWithOptions(input string, opts fetch.Options) (*fetchedSource, e
 		return &fetchedSource{src: src}, nil
 
 	default:
+		if src.Type == source.TypeGit {
+			return nil, fmt.Errorf("%w: %w", errSourceUnsupported, fetch.ErrGitNotSupported)
+		}
 		return nil, fmt.Errorf("%w: source type %q is not yet supported", errSourceUnsupported, src.Type)
 	}
 }

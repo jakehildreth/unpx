@@ -88,6 +88,7 @@ type adoptCandidate struct {
 	InvalidCause  string
 	Entry         lock.Entry
 	NpxRecord     json.RawMessage
+	SourceBaseURL string
 	UnpxEntry     lock.Entry
 	HasUnpx       bool
 }
@@ -115,7 +116,11 @@ var adoptInteraction = func() (bool, adoptPicker) {
 	return term.IsTerminal(int(os.Stdin.Fd())), prompt.NewPicker()
 }
 
-var adoptAgentHash = computeHash
+var (
+	adoptAgentHash = computeHash
+	adoptReadDir   = os.ReadDir
+	adoptReadFile  = os.ReadFile
+)
 
 var adoptLockWrites = struct {
 	unpx func(string, *lock.File) error
@@ -214,7 +219,7 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 	}
 	selected, cancelled, selectErr := selectAdoptCandidates(opts, candidates, picker)
 	if selectErr != nil {
-		return finishAdoptUsage(opts.json, selectErr, out, errOut)
+		return finishAdoptSelectionError(opts.json, selectErr, out, errOut)
 	}
 	if cancelled || len(selected) == 0 {
 		return finishAdoptEmpty(opts.json, out)
@@ -255,6 +260,13 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 		executeAdopt(item, result)
 	}
 	return finishAdoptSelected(opts.json, envelope, out, errOut)
+}
+
+func finishAdoptSelectionError(jsonMode bool, err *adoptError, out, errOut io.Writer) int {
+	if err.Code == "interaction-failed" {
+		return finishAdoptRuntime(jsonMode, err, out, errOut)
+	}
+	return finishAdoptUsage(jsonMode, err, out, errOut)
 }
 
 func finishAdoptUsage(jsonMode bool, err *adoptError, out, errOut io.Writer) int {
@@ -395,7 +407,7 @@ func discoverAdoptScope(global bool) ([]*adoptCandidate, error) {
 		return nil, err
 	}
 	for name, raw := range npxLock.Skills {
-		entry, err := adoptNpxEntry(raw, global)
+		entry, sourceBaseURL, err := adoptNpxEntry(raw, global)
 		if err != nil {
 			return nil, fmt.Errorf("parse upstream skill %q: %w", name, err)
 		}
@@ -407,6 +419,7 @@ func discoverAdoptScope(global bool) ([]*adoptCandidate, error) {
 		candidate.Origin = "npx"
 		candidate.Entry = entry
 		candidate.NpxRecord = raw
+		candidate.SourceBaseURL = sourceBaseURL
 	}
 
 	entries, err := os.ReadDir(store)
@@ -434,27 +447,27 @@ func discoverAdoptScope(global bool) ([]*adoptCandidate, error) {
 	return candidates, nil
 }
 
-func adoptNpxEntry(raw json.RawMessage, global bool) (lock.Entry, error) {
+func adoptNpxEntry(raw json.RawMessage, global bool) (lock.Entry, string, error) {
 	if global {
 		var entry uplock.GlobalEntry
 		if err := json.Unmarshal(raw, &entry); err != nil {
-			return lock.Entry{}, err
+			return lock.Entry{}, "", err
 		}
 		return lock.Entry{
 			Source: entry.Source, SourceURL: entry.SourceURL, SourceType: entry.SourceType,
 			Ref: entry.Ref, Commit: entry.Commit, SkillPath: entry.SkillPath, SkillName: entry.SkillName,
 			InstallMode: entry.InstallMode, Mode: upstreamMode(entry.InstallMode, entry.SourceType),
-		}, nil
+		}, entry.SourceBaseURL, nil
 	}
 	var entry uplock.ProjectEntry
 	if err := json.Unmarshal(raw, &entry); err != nil {
-		return lock.Entry{}, err
+		return lock.Entry{}, "", err
 	}
 	return lock.Entry{
 		Source: entry.Source, SourceURL: entry.SourceURL, SourceType: entry.SourceType,
 		Ref: entry.Ref, Commit: entry.Commit, SkillPath: entry.SkillPath, SkillName: entry.SkillName,
 		InstallMode: entry.InstallMode, Mode: upstreamMode(entry.InstallMode, entry.SourceType),
-	}, nil
+	}, "", nil
 }
 
 func sameAdoptJSON(a, b json.RawMessage) bool {
@@ -487,22 +500,66 @@ func adoptNpxLockPath(global bool) (string, error) {
 }
 
 func validateAdoptCanonical(path string) (bool, string) {
-	info, err := os.Stat(path)
-	if err != nil || !info.IsDir() {
-		return false, "skill directory does not exist"
-	}
-	skillFile, ok := findListSkillFile(path)
-	if !ok {
-		return false, "SKILL.md is missing"
-	}
-	data, err := os.ReadFile(skillFile)
+	valid, cause, err := inspectAdoptCanonical(path)
 	if err != nil {
 		return false, err.Error()
 	}
-	if _, ok := parseListSkillDefinition(string(data)); !ok {
-		return false, "SKILL.md frontmatter is invalid"
+	return valid, cause
+}
+
+func inspectAdoptCanonical(path string) (bool, string, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "skill directory does not exist", nil
+		}
+		return false, "", fmt.Errorf("stat %s: %w", path, err)
 	}
-	return true, ""
+	if !info.IsDir() {
+		return false, "skill directory does not exist", nil
+	}
+	entries, err := adoptReadDir(path)
+	if err != nil {
+		return false, "", fmt.Errorf("read %s: %w", path, err)
+	}
+	skillFile := ""
+	for _, entry := range entries {
+		if !strings.EqualFold(entry.Name(), "SKILL.md") {
+			continue
+		}
+		candidate := filepath.Join(path, entry.Name())
+		info, err := os.Stat(candidate)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return false, "", fmt.Errorf("stat %s: %w", candidate, err)
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if entry.Name() == "SKILL.md" {
+			skillFile = candidate
+			break
+		}
+		if skillFile == "" {
+			skillFile = candidate
+		}
+	}
+	if skillFile == "" {
+		return false, "SKILL.md is missing", nil
+	}
+	data, err := adoptReadFile(skillFile)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "SKILL.md is missing", nil
+		}
+		return false, "", fmt.Errorf("read %s: %w", skillFile, err)
+	}
+	if _, ok := parseListSkillDefinition(string(data)); !ok {
+		return false, "SKILL.md frontmatter is invalid", nil
+	}
+	return true, "", nil
 }
 
 func selectAdoptCandidates(opts *adoptOptions, candidates []*adoptCandidate, picker adoptPicker) ([]*adoptCandidate, bool, *adoptError) {
@@ -693,7 +750,7 @@ func buildAdoptedEntry(candidate *adoptCandidate, fetchOpts fetch.Options) (lock
 	if err != nil {
 		return lock.Entry{}, &adoptError{
 			Code:    "ownership-verification-failed",
-			Message: fmt.Sprintf("failed to inspect agent-specific installations for %q: %v", candidate.Selector(), err),
+			Message: fmt.Sprintf("failed to verify ownership for %q: %v", candidate.Selector(), err),
 			Details: map[string]any{},
 		}
 	}
@@ -732,7 +789,11 @@ func discoverAdoptAgentCopies(candidate *adoptCandidate) ([]string, map[string]s
 	hashes := make(map[string]string)
 	for _, dir := range sortedListAgentDirectories(dirs) {
 		path := filepath.Join(dir, candidate.Name)
-		if valid, _ := validateAdoptCanonical(path); !valid {
+		valid, _, err := inspectAdoptCanonical(path)
+		if err != nil {
+			return nil, nil, err
+		}
+		if !valid {
 			continue
 		}
 		for _, agent := range dirs[dir] {
@@ -774,6 +835,9 @@ func discoverAdoptAgentCopies(candidate *adoptCandidate) ([]string, map[string]s
 func fetchAdoptRemoteHash(candidate *adoptCandidate, fetchOpts fetch.Options) (string, *adoptError) {
 	entry := candidate.Entry
 	input := entry.SourceURL
+	if entry.SourceType == string(source.TypeWellKnown) && candidate.SourceBaseURL != "" {
+		input = candidate.SourceBaseURL
+	}
 	if input == "" {
 		input = entry.Source
 	}
@@ -784,10 +848,21 @@ func fetchAdoptRemoteHash(candidate *adoptCandidate, fetchOpts fetch.Options) (s
 			Details: map[string]any{"source": nil, "path": nil},
 		}
 	}
-	if entry.Ref != "" && !strings.Contains(input, "#") && !strings.Contains(input, "/tree/") {
-		input += "#" + url.QueryEscape(entry.Ref)
+	var fetched *fetchedSource
+	var err error
+	switch source.Type(entry.SourceType) {
+	case source.TypeWellKnown:
+		fetched, err = fetchAdoptWellKnown(candidate, input, fetchOpts)
+	case source.TypeDownload:
+		var result *fetch.Result
+		result, err = fetch.Download(input, fetchOpts)
+		fetched = &fetchedSource{src: &source.Source{Type: source.TypeDownload, URL: input}, result: result}
+	default:
+		if entry.Ref != "" && !strings.Contains(input, "#") && !strings.Contains(input, "/tree/") {
+			input += "#" + url.QueryEscape(entry.Ref)
+		}
+		fetched, err = fetchSourceWithOptions(input, fetchOpts)
 	}
-	fetched, err := fetchSourceWithOptions(input, fetchOpts)
 	if err != nil {
 		code := "source-fetch-failed"
 		message := fmt.Sprintf("failed to fetch source %q for %q: %v", entry.Source, candidate.Selector(), err)
@@ -823,6 +898,36 @@ func fetchAdoptRemoteHash(candidate *adoptCandidate, fetchOpts fetch.Options) (s
 		}
 	}
 	return hash, nil
+}
+
+func fetchAdoptWellKnown(candidate *adoptCandidate, baseURL string, opts fetch.Options) (*fetchedSource, error) {
+	index, err := fetch.DiscoverWellKnown(baseURL)
+	if err != nil {
+		return nil, err
+	}
+	originalName := candidate.Entry.SkillName
+	if originalName == "" {
+		originalName = candidate.Name
+	}
+	var match *fetch.WellKnownEntry
+	for i := range index.Entries {
+		entry := &index.Entries[i]
+		if entry.Name != originalName && entry.Name != candidate.Name {
+			continue
+		}
+		if match != nil {
+			return nil, errors.New("multiple matching skills in well-known index")
+		}
+		match = entry
+	}
+	if match == nil {
+		return nil, fmt.Errorf("installed skill %q not found in well-known index", candidate.Name)
+	}
+	result, err := fetch.WellKnownSkill(*match, opts)
+	if err != nil {
+		return nil, err
+	}
+	return &fetchedSource{src: &source.Source{Type: source.TypeWellKnown, URL: baseURL}, result: result}, nil
 }
 
 func adoptSourceDetails(entry lock.Entry) map[string]any {
@@ -1001,6 +1106,14 @@ func recoverAdoptUnpxWriteFailure(item adoptPrepared, result *adoptResult, unpxP
 			ownership = "unknown"
 		}
 		failAdopt(result, "lock-write-failed", fmt.Sprintf("failed to write unpx lock for %q: %v", candidate.Selector(), writeErr), ownership, details)
+		return
+	}
+	if !npxOwned {
+		ownership := "transferred"
+		if hadUnpx {
+			ownership = "npx-removed"
+		}
+		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: unpx write returned an error after npx ownership was removed", candidate.Selector()), ownership, details)
 		return
 	}
 
