@@ -291,11 +291,11 @@ func TestListJSON(t *testing.T) {
 	}
 }
 
-// TestListAgentFilter verifies -a filters to skills installed for that agent.
+// TestListAgentFilter verifies -a excludes skills without a discovered installation for that agent.
 func TestListAgentFilter(t *testing.T) {
 	setupProjectWithSkill(t)
 	var out, errOut bytes.Buffer
-	code := Main([]string{"list", "--json", "-a", "codex"}, &out, &errOut)
+	code := Main([]string{"list", "--json", "-a", "adal"}, &out, &errOut)
 	if code != ExitOK {
 		t.Fatalf("exit = %d", code)
 	}
@@ -305,7 +305,7 @@ func TestListAgentFilter(t *testing.T) {
 	}
 	for _, e := range entries {
 		if e.Name == "pdf" {
-			t.Error("pdf installed only for claude-code must be filtered out")
+			t.Error("pdf without an adal installation must be filtered out")
 		}
 	}
 }
