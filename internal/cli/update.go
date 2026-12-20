@@ -20,6 +20,7 @@ import (
 	"unpx/internal/lock"
 	"unpx/internal/prompt"
 	"unpx/internal/source"
+	"unpx/internal/uplock"
 )
 
 // updateOptions carries the parsed update/check flags (upstream
@@ -340,6 +341,19 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 	for _, work := range p.works {
 		entry := work.entry
 		inspection := work.inspection
+		if !checkOnly || inspection.reconcile {
+			changed, err := refreshUpdateWork(&work, p.storeDir)
+			if err != nil {
+				_, _ = fmt.Fprintf(out, "  x failed to %s %s: %v\n", updateAction(checkOnly), work.name, err)
+				failed++
+				continue
+			}
+			if changed && !inspection.reconcile && work.resolution != "preserve" {
+				_, _ = fmt.Fprintf(out, "  x failed to %s %s: canonical content changed during %s; rerun\n", updateAction(checkOnly), work.name, updateAction(checkOnly))
+				failed++
+				continue
+			}
+		}
 		if checkOnly {
 			if inspection.reconcile {
 				entry.ComputedHash = inspection.currentHash
@@ -495,6 +509,33 @@ func (p *updateScopePlan) scope() string {
 	return "project"
 }
 
+func updateAction(checkOnly bool) string {
+	if checkOnly {
+		return "check"
+	}
+	return "update"
+}
+
+// refreshUpdateWork rehashes and reclassifies canonical content after all
+// interactive decisions, immediately before a write or acknowledgment.
+func refreshUpdateWork(work *updateWork, storeDir string) (bool, error) {
+	currentHash, err := hashCanonicalSkill(storeDir, work.name)
+	if err != nil {
+		return false, fmt.Errorf("rehash canonical content: %w", err)
+	}
+	inspection := work.inspection
+	if currentHash == inspection.currentHash {
+		return false, nil
+	}
+	inspection.currentHash = currentHash
+	if work.entry.SourceType == string(source.TypeLocal) {
+		classifyLocalContent(work.entry, inspection)
+	} else {
+		classifyRemoteContent(work.entry, inspection, nil)
+	}
+	return true, nil
+}
+
 func updateNeedsResolution(entry lock.Entry, inspection *updateInspection) bool {
 	if inspection.state == updateLocalDrift || inspection.state == updateContentConflict || inspection.state == updateUnresolvedBaseline {
 		return true
@@ -502,29 +543,64 @@ func updateNeedsResolution(entry lock.Entry, inspection *updateInspection) bool 
 	return inspection.state == updateRemote && entry.ComputedHash != entry.RemoteHash
 }
 
+func hashCanonicalSkill(storeDir, name string) (string, error) {
+	storePath := filepath.Join(storeDir, name)
+	currentHash, err := computeHash(storePath)
+	if err == nil {
+		return currentHash, nil
+	}
+	resolved, resolveErr := filepath.EvalSymlinks(storePath)
+	if resolveErr != nil {
+		return "", err
+	}
+	return computeHash(resolved)
+}
+
+func classifyLocalContent(entry lock.Entry, inspection *updateInspection) {
+	inspection.state = updateCurrent
+	inspection.reconcile = false
+	if entry.ComputedHash == "" {
+		inspection.state = updateUnresolvedBaseline
+	} else if inspection.currentHash != entry.ComputedHash {
+		inspection.state = updateLocalDrift
+	}
+}
+
+func classifyRemoteContent(entry lock.Entry, inspection *updateInspection, currentErr error) {
+	inspection.state = updateCurrent
+	inspection.reconcile = false
+	if entry.ComputedHash == "" || entry.RemoteHash == "" {
+		if currentErr == nil && inspection.currentHash == inspection.remoteHash {
+			inspection.reconcile = true
+		} else {
+			inspection.state = updateUnresolvedBaseline
+		}
+		return
+	}
+	localDrift := currentErr != nil || inspection.currentHash != entry.ComputedHash
+	remoteUpdate := inspection.remoteHash != entry.RemoteHash
+	switch {
+	case localDrift && remoteUpdate:
+		inspection.state = updateContentConflict
+	case localDrift:
+		inspection.state = updateLocalDrift
+	case remoteUpdate:
+		inspection.state = updateRemote
+	}
+}
+
 // inspectSkillForUpdate hashes canonical and fetched content once and
 // classifies their differences against the independent schema v2 baselines.
 func inspectSkillForUpdate(name string, entry lock.Entry, storeDir string) (*updateInspection, error) {
 	inspection := &updateInspection{state: updateCurrent}
-	storePath := filepath.Join(storeDir, name)
-	currentHash, currentErr := computeHash(storePath)
-	if currentErr != nil {
-		resolved, err := filepath.EvalSymlinks(storePath)
-		if err == nil {
-			currentHash, currentErr = computeHash(resolved)
-		}
-	}
+	currentHash, currentErr := hashCanonicalSkill(storeDir, name)
 	inspection.currentHash = currentHash
 
 	if entry.SourceType == string(source.TypeLocal) {
 		if currentErr != nil {
 			return nil, fmt.Errorf("hash local skill: %w", currentErr)
 		}
-		if entry.ComputedHash == "" {
-			inspection.state = updateUnresolvedBaseline
-		} else if currentHash != entry.ComputedHash {
-			inspection.state = updateLocalDrift
-		}
+		classifyLocalContent(entry, inspection)
 		return inspection, nil
 	}
 
@@ -540,21 +616,39 @@ func inspectSkillForUpdate(name string, entry lock.Entry, storeDir string) (*upd
 	}
 	inspection.cleanup = func() { _ = os.RemoveAll(fs.result.TempDir) }
 
-	root := fs.result.RootDir
+	root, err := filepath.EvalSymlinks(fs.result.RootDir)
+	if err != nil {
+		inspection.cleanup()
+		return nil, err
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		inspection.cleanup()
+		return nil, err
+	}
 	sub := entry.SkillPath
 	if sub == "" {
 		sub = fs.src.Subpath
 	}
 	if sub != "" {
-		root = filepath.Join(root, filepath.FromSlash(sub))
-		info, err := os.Stat(root)
+		resolved, ok := realPathWithinRoot(root, filepath.Join(root, filepath.FromSlash(sub)))
+		if !ok {
+			inspection.cleanup()
+			return nil, fmt.Errorf("skill path %q escapes fetched source", sub)
+		}
+		info, err := os.Stat(resolved)
 		if err != nil {
 			inspection.cleanup()
 			return nil, fmt.Errorf("skill path %q no longer in source", sub)
 		}
 		if !info.IsDir() {
-			root = filepath.Dir(root)
+			resolved, ok = realPathWithinRoot(root, filepath.Dir(resolved))
+			if !ok {
+				inspection.cleanup()
+				return nil, fmt.Errorf("skill path %q escapes fetched source", sub)
+			}
 		}
+		root = resolved
 	}
 
 	remoteHash, err := computeHash(root)
@@ -564,28 +658,11 @@ func inspectSkillForUpdate(name string, entry lock.Entry, storeDir string) (*upd
 	}
 	inspection.remoteHash = remoteHash
 	inspection.fetchedRoot = root
-	if entry.ComputedHash == "" || entry.RemoteHash == "" {
-		if currentErr != nil {
-			inspection.cleanup()
-			return nil, fmt.Errorf("canonical content is unavailable: %w", currentErr)
-		}
-		if currentHash == remoteHash {
-			inspection.reconcile = true
-		} else {
-			inspection.state = updateUnresolvedBaseline
-		}
-		return inspection, nil
+	if (entry.ComputedHash == "" || entry.RemoteHash == "") && currentErr != nil {
+		inspection.cleanup()
+		return nil, fmt.Errorf("canonical content is unavailable: %w", currentErr)
 	}
-	localDrift := currentErr != nil || currentHash != entry.ComputedHash
-	remoteUpdate := remoteHash != entry.RemoteHash
-	switch {
-	case localDrift && remoteUpdate:
-		inspection.state = updateContentConflict
-	case localDrift:
-		inspection.state = updateLocalDrift
-	case remoteUpdate:
-		inspection.state = updateRemote
-	}
+	classifyRemoteContent(entry, inspection, currentErr)
 	return inspection, nil
 }
 
@@ -595,17 +672,11 @@ func reinstallSkill(name string, entry lock.Entry, fetchedRoot, storeDir string,
 	storePath := filepath.Join(storeDir, name)
 
 	// Stage, rename into place (Failure Atomicity).
-	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+	tmp, err := stageSkillForInstall(fetchedRoot, storeDir)
+	if err != nil {
 		return nil, err
 	}
-	tmp, err := os.MkdirTemp(storeDir, ".staging-*")
-	if err != nil {
-		return nil, fmt.Errorf("create staging dir: %w", err)
-	}
 	defer func() { _ = os.RemoveAll(tmp) }()
-	if err := copyTreeForAdd(fetchedRoot, tmp); err != nil {
-		return nil, fmt.Errorf("stage skill: %w", err)
-	}
 	if err := os.RemoveAll(storePath); err != nil {
 		return nil, err
 	}
@@ -642,23 +713,66 @@ func reinstallSkill(name string, entry lock.Entry, fetchedRoot, storeDir string,
 	return agentHashes, nil
 }
 
-// repairScope removes unpx-owned staging artifacts and re-links broken agent
-// links/junctions whose target is missing. Canonical untracked skills survive.
+// upstreamOwnedNames returns skills owned by the shared store's upstream locks.
+func upstreamOwnedNames(global bool) (map[string]bool, error) {
+	owned := map[string]bool{}
+	if global {
+		path, err := uplock.GlobalLockPath()
+		if err != nil {
+			return nil, err
+		}
+		file, err := uplock.ReadGlobal(path)
+		if err != nil {
+			return nil, err
+		}
+		for name := range file.Skills {
+			owned[name] = true
+		}
+		return owned, nil
+	}
+	file, err := uplock.ReadProject("skills-lock.json")
+	if err != nil {
+		return nil, err
+	}
+	for name := range file.Skills {
+		owned[name] = true
+	}
+	return owned, nil
+}
+
+// provableIncompleteStaging requires both unpx's interrupted-copy marker and
+// the absence of a valid skill. A staging-like directory name proves neither.
+func provableIncompleteStaging(dir string) bool {
+	valid, _, err := inspectAdoptCanonical(dir)
+	if err != nil || valid {
+		return false
+	}
+	marker, err := os.ReadFile(filepath.Join(dir, stagingMarkerName))
+	return err == nil && string(marker) == stagingMarkerContent
+}
+
+// repairScope removes only provably unpx-owned incomplete staging artifacts
+// and re-links broken agent links/junctions whose target is missing.
 func repairScope(lk *lock.File, storeDir string, global bool, out io.Writer) error {
-	// Only unpx's own staging directories are provably incomplete artifacts.
-	// Every other canonical directory may be adoptable user content.
+	upstreamOwned, err := upstreamOwnedNames(global)
+	if err != nil {
+		return err
+	}
 	entries, err := os.ReadDir(storeDir)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	for _, e := range entries {
-		if !e.IsDir() || !strings.HasPrefix(e.Name(), ".staging-") {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), ".staging-") || upstreamOwned[e.Name()] {
 			continue
 		}
 		dir := filepath.Join(storeDir, e.Name())
-		_, _ = fmt.Fprintf(out, "  - removing stray %s\n", e.Name())
+		if !provableIncompleteStaging(dir) {
+			continue
+		}
+		_, _ = fmt.Fprintf(out, "  - removing incomplete staging %s\n", e.Name())
 		if err := os.RemoveAll(dir); err != nil {
-			return fmt.Errorf("remove stray %s: %w", e.Name(), err)
+			return fmt.Errorf("remove incomplete staging %s: %w", e.Name(), err)
 		}
 	}
 

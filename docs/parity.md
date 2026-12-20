@@ -133,23 +133,30 @@ Behavior notes:
   and local drift require interactive or keyed replace/preserve decisions.
   Replace installs fetched remote content and converges both baselines;
   preserve leaves canonical bytes unchanged and acknowledges current local
-  and fetched remote hashes. Ordinary `-y` supplies no decision.
+  and fetched remote hashes. Ordinary `-y` supplies no decision. Canonical
+  content is rehashed and reclassified immediately before replacement or
+  acknowledgment; concurrent edits block replacement, and preserve uses the
+  fresh hash.
 - **Legacy reconciliation:** selected unresolved entries establish baselines
   automatically only when current canonical and remote content match.
   Differences require resolution; unavailable content fails loudly. Check may
   write baseline metadata but never changes canonical content. File and
   directory `skillPath` values hash the same skill folder without rewriting
-  source metadata.
+  source metadata. Both forms resolve inside the real fetched root; traversal
+  and symlink escapes fail before hashing or replacement.
 - **Copies stay copies:** reinstall honors the lock's `mode` (upstream fix
   34a28bf). Verified by `TestUpdateCopyStaysCopy`.
 - **check repairs:** broken agent symlinks/junctions whose target is missing
   are re-linked from the store (verified by `TestCheckRepairsBrokenLink`;
   the Windows junction case shares `link.Install`).
-- **Stray removal:** check removes only provably unpx-owned `.staging-*`
-  artifacts. Valid Canonical Untracked Skills are adoptable user content and
-  survive check, as do upstream-managed skills. Safe link/junction repair is
-  unchanged. Regression tests: `TestCheckKeepsCanonicalUntrackedSkill`,
-  `TestCheckKeepsUpstreamManagedSkills`, and `TestCheckRemovesStagingArtifacts`.
+- **Stray removal:** staging copies carry an unpx marker until copying
+  completes. Check deletes a `.staging-*` directory only when that exact
+  marker proves an interrupted unpx copy and no valid skill exists. Valid
+  skills, upstream-owned entries, and unmarked user directories with staging
+  names survive. Safe link/junction repair is unchanged. Regression tests:
+  `TestCheckKeepsCanonicalUntrackedSkill`,
+  `TestCheckKeepsUpstreamManagedSkills`, and
+  `TestCheckStagingOwnershipAndCompleteness`.
 - **Scope picker:** upstream prompts interactively when no flag and TTY;
   unpx currently follows the non-interactive auto-detect path
   unconditionally. Interactive picker tracked as a gap.

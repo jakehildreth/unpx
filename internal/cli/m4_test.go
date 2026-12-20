@@ -342,6 +342,107 @@ func TestUpdateInteractiveContentResolution(t *testing.T) {
 	}
 }
 
+func TestUpdateInteractiveRechecksConcurrentCanonicalEdits(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	concurrent := "---\nname: zzz\ndescription: concurrent\n---\n\n# new edit during prompt\n"
+	addSecondSkill := func(t *testing.T, proj, canonical, computedHash, remoteHash string) string {
+		t.Helper()
+		canonicalPath := filepath.Join(proj, ".agents", "skills", "zzz", "SKILL.md")
+		if err := os.MkdirAll(filepath.Dir(canonicalPath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(canonicalPath, []byte(canonical), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		lockPath := filepath.Join(proj, "unpx-lock.json")
+		lk, err := lockReadForTest(lockPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		lk.Skills["zzz"] = lock.Entry{
+			Source: "owner/repo", SourceURL: "https://github.com/owner/repo", SourceType: "github",
+			ComputedHash: computedHash, RemoteHash: remoteHash, Mode: lock.ModeSymlink,
+		}
+		if err := lock.Write(lockPath, lk); err != nil {
+			t.Fatal(err)
+		}
+		return canonicalPath
+	}
+
+	t.Run("routine replacement does not overwrite a new edit", func(t *testing.T) {
+		proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+		if err := os.WriteFile(filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md"), []byte(drifted), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		secondPath := addSecondSkill(t, proj, testSkillMD, hashUpdateContent(t, testSkillMD), hashUpdateContent(t, testSkillMD))
+		srv := fakeRepoServer(t, changed)
+		defer stubFetchClient(srv)()
+		picker := &fakeAdoptPicker{scope: "preserve", onSelect: func() {
+			if err := os.WriteFile(secondPath, []byte(concurrent), 0o644); err != nil {
+				t.Errorf("edit second skill during first prompt: %v", err)
+			}
+		}}
+		useFakeAdoptInteraction(t, picker)
+
+		var out, errOut bytes.Buffer
+		if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitError {
+			t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+		}
+		data, err := os.ReadFile(secondPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != concurrent {
+			t.Errorf("routine update overwrote concurrent edit: %q", data)
+		}
+		lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := lk.Skills["zzz"]
+		if entry.ComputedHash != hashUpdateContent(t, testSkillMD) || entry.RemoteHash != hashUpdateContent(t, testSkillMD) {
+			t.Errorf("concurrent edit was acknowledged with stale baselines: %+v", entry)
+		}
+	})
+
+	t.Run("preserve acknowledges the fresh edit rather than the cached hash", func(t *testing.T) {
+		proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+		if err := os.WriteFile(filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md"), []byte(drifted), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		secondPath := addSecondSkill(t, proj, drifted, hashUpdateContent(t, drifted), hashUpdateContent(t, testSkillMD))
+		srv := fakeRepoServer(t, changed)
+		defer stubFetchClient(srv)()
+		picker := &fakeAdoptPicker{scope: "preserve", onSelect: func() {
+			if err := os.WriteFile(secondPath, []byte(concurrent), 0o644); err != nil {
+				t.Errorf("edit second skill during first prompt: %v", err)
+			}
+		}}
+		useFakeAdoptInteraction(t, picker)
+
+		var out, errOut bytes.Buffer
+		if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitOK {
+			t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+		}
+		data, err := os.ReadFile(secondPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != concurrent {
+			t.Errorf("preserve changed concurrent edit: %q", data)
+		}
+		lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		entry := lk.Skills["zzz"]
+		if entry.ComputedHash != hashUpdateContent(t, concurrent) || entry.RemoteHash != hashUpdateContent(t, changed) {
+			t.Errorf("preserve acknowledged stale hashes: %+v", entry)
+		}
+	})
+}
+
 func TestUpdateBothScopesContentKeys(t *testing.T) {
 	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
 	t.Run("bare duplicate key is ambiguous", func(t *testing.T) {
@@ -641,6 +742,72 @@ func TestUpdateNormalizesLegacySkillPath(t *testing.T) {
 	}
 }
 
+func TestUpdateRejectsLegacySkillPathTraversal(t *testing.T) {
+	outside, err := os.MkdirTemp("", "unpx-outside-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(outside) })
+	outsideContent := "---\nname: outside\ndescription: must never be read\n---\n"
+	if err := os.WriteFile(filepath.Join(outside, "SKILL.md"), []byte(outsideContent), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, fileForm := range []bool{false, true} {
+		name := "directory"
+		if fileForm {
+			name = "file"
+		}
+		t.Run(name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			canonicalPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+			lockPath := filepath.Join(proj, "unpx-lock.json")
+			lk, err := lockReadForTest(lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := lk.Skills["pdf"]
+			entry.SkillPath = filepath.Join("..", "..", "..", filepath.Base(outside))
+			if fileForm {
+				entry.SkillPath = filepath.Join(entry.SkillPath, "SKILL.md")
+			}
+			lk.Skills["pdf"] = entry
+			if err := lock.Write(lockPath, lk); err != nil {
+				t.Fatal(err)
+			}
+			srv := fakeRepoServer(t, testSkillMD)
+			defer stubFetchClient(srv)()
+
+			var checkOut, checkErr bytes.Buffer
+			if code := Main([]string{"check", "-y", "-p"}, &checkOut, &checkErr); code != ExitError {
+				t.Fatalf("check exit = %d, stdout = %q, stderr = %q", code, checkOut.String(), checkErr.String())
+			}
+			if !strings.Contains(checkOut.String(), "failed to check pdf") {
+				t.Errorf("traversal was inspected as source content: %q", checkOut.String())
+			}
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitError {
+				t.Fatalf("update exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+			}
+			data, err := os.ReadFile(canonicalPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != testSkillMD {
+				t.Errorf("outside content replaced canonical skill: %q", data)
+			}
+			outsideData, err := os.ReadFile(filepath.Join(outside, "SKILL.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(outsideData) != outsideContent {
+				t.Errorf("outside content changed: %q", outsideData)
+			}
+		})
+	}
+}
+
 func TestUpdateReportsPerSkillFailureAndContinues(t *testing.T) {
 	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
 	brokenStore := filepath.Join(proj, ".agents", "skills", "broken")
@@ -811,30 +978,69 @@ func TestCheckRepairsBrokenLink(t *testing.T) {
 	}
 }
 
-// TestCheckRemovesStagingArtifacts verifies check removes only provably
-// unpx-owned incomplete staging directories from the canonical store.
-func TestCheckRemovesStagingArtifacts(t *testing.T) {
+// TestCheckStagingOwnershipAndCompleteness verifies a staging-like name is
+// never enough evidence for deletion.
+func TestCheckStagingOwnershipAndCompleteness(t *testing.T) {
 	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+	store := filepath.Join(proj, ".agents", "skills")
+	const marker = "unpx:incomplete-staging:v1\n"
 
-	stray := filepath.Join(proj, ".agents", "skills", ".staging-interrupted")
-	if err := os.MkdirAll(stray, 0o755); err != nil {
+	valid := filepath.Join(store, ".staging-valid")
+	if err := os.MkdirAll(valid, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(stray, "SKILL.md"), []byte(testSkillMD), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(valid, "SKILL.md"), []byte(testSkillMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(valid, ".unpx-staging"), []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := filepath.Join(store, ".staging-upstream")
+	if err := os.MkdirAll(upstream, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(upstream, ".unpx-staging"), []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := `{"version":2,"skills":{".staging-upstream":{"source":"owner/repo","sourceType":"github","computedHash":"abc"}}}`
+	if err := os.WriteFile(filepath.Join(proj, "skills-lock.json"), []byte(up), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	user := filepath.Join(store, ".staging-user")
+	if err := os.MkdirAll(user, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(user, "partial"), []byte("user data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	incomplete := filepath.Join(store, ".staging-unpx")
+	if err := os.MkdirAll(incomplete, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(incomplete, ".unpx-staging"), []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(incomplete, "partial"), []byte("interrupted copy"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 
 	srv := fakeRepoServer(t, testSkillMD)
-	restore := stubFetchClient(srv)
-	defer restore()
+	defer stubFetchClient(srv)()
 
 	var out, errOut bytes.Buffer
-	code := Main([]string{"check", "-y", "-p"}, &out, &errOut)
-	if code != ExitOK {
-		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	if code := Main([]string{"check", "-y", "-p"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
 	}
-	if _, err := os.Stat(stray); !os.IsNotExist(err) {
-		t.Errorf("stray store folder still present (err = %v)", err)
+	for _, preserved := range []string{valid, upstream, user} {
+		if _, err := os.Stat(preserved); err != nil {
+			t.Errorf("check removed protected staging path %s: %v", preserved, err)
+		}
+	}
+	if _, err := os.Stat(incomplete); !os.IsNotExist(err) {
+		t.Errorf("provably unpx-owned incomplete artifact still present (err = %v)", err)
 	}
 }
 
