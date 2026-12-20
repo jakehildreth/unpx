@@ -82,33 +82,27 @@ func TestAdoptRecoveryPreparationReusesCompletePersistedEntry(t *testing.T) {
 func TestAdoptRollbackVerificationReadFailureOwnershipUnknown(t *testing.T) {
 	project, _, _ := setupAdoptContentMismatchProject(t)
 	chdir(t, project)
+	candidate := &adoptCandidate{Name: "pdf", CanonicalPath: filepath.Join(project, ".agents", "skills", "pdf"), Scope: "project", Origin: "untracked"}
+	unpxPath := filepath.Join(project, "unpx-lock.json")
+	observed := &lock.File{Version: 2, Skills: map[string]lock.Entry{"pdf": {Source: "owner/repo", SourceType: "github", SkillPath: "skills/pdf", ComputedHash: strings.Repeat("a", 64), RemoteHash: strings.Repeat("a", 64), Mode: lock.ModeSymlink}}}
 	originalWrites, originalReads := adoptLockWrites, adoptLockReads
 	t.Cleanup(func() { adoptLockWrites = originalWrites; adoptLockReads = originalReads })
-	failedWrite := false
+	writeCalls := 0
 	adoptLockWrites.unpx = func(string, *lock.File) error {
-		failedWrite = true
+		writeCalls++
 		return errors.New("injected rollback write failure")
 	}
-	adoptLockReads.unpx = func(path string) (*lock.File, error) {
-		if failedWrite {
-			return nil, errors.New("injected verification read failure")
-		}
-		return lock.Read(path)
+	readCalls := 0
+	adoptLockReads.unpx = func(string) (*lock.File, error) {
+		readCalls++
+		return nil, errors.New("injected verification read failure")
 	}
-	var out, errOut bytes.Buffer
-	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
-	if code := Main(args, &out, &errOut); code != ExitError {
-		t.Fatalf("rollback verification exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	err := rollbackAdoptedUntracked(candidate, unpxPath, observed, nil, adoptResolution{Source: "owner/repo", Path: "skills/pdf"})
+	if err == nil || err.Code != "lock-read-failed" || adoptRollbackOwnership(err) != "unknown" || writeCalls != 1 || readCalls != 1 {
+		t.Fatalf("rollback verification error = %+v, ownership = %q, writes = %d, reads = %d", err, adoptRollbackOwnership(err), writeCalls, readCalls)
 	}
-	var envelope adoptEnvelope
-	if err := json.Unmarshal(out.Bytes(), &envelope); err != nil {
-		t.Fatal(err)
-	}
-	if len(envelope.Results) != 1 || envelope.Results[0].OwnershipResult == nil || *envelope.Results[0].OwnershipResult != "unknown" {
-		t.Fatalf("rollback verification result = %+v", envelope.Results)
-	}
-	if _, err := os.Stat(filepath.Join(project, ".agents", "skills", adoptBackupDirName)); err != nil {
-		t.Fatalf("recovery artifacts missing after unknown ownership: %v", err)
+	if _, remains := observed.Skills["pdf"]; remains {
+		t.Fatal("rollback test did not use the delete-record write path")
 	}
 }
 
@@ -270,34 +264,47 @@ func TestAdoptRestoredRecoveryFinalReadFailureOwnershipUnknown(t *testing.T) {
 	}
 }
 
-func TestAdoptRecoveryRejectsSourceAndPathAssignments(t *testing.T) {
-	for _, assignment := range []string{"--source", "--path"} {
-		t.Run(assignment, func(t *testing.T) {
-			local := "local"
-			fixture := writeAdoptRecoveryFixture(t, "pdf", "remote", &local, true, false)
-			value := "pdf=owner/repo"
-			if assignment == "--path" {
-				value = "pdf=skills/pdf"
-			}
-			before := readAdoptSecondFile(t, fixture.metadataPath)
-			var out, errOut bytes.Buffer
-			args := []string{"adopt", "pdf", "-p", "-y", "--json", assignment, value}
-			if code := Main(args, &out, &errOut); code != ExitUsage {
-				t.Fatalf("recovery %s exit = %d, stdout = %s, stderr = %s", assignment, code, out.String(), errOut.String())
-			}
-			var envelope adoptEnvelope
-			if err := json.Unmarshal(out.Bytes(), &envelope); err != nil {
-				t.Fatal(err)
-			}
-			if len(envelope.Errors) != 1 || envelope.Errors[0].Code != "inapplicable-input-key" {
-				t.Fatalf("recovery %s errors = %+v", assignment, envelope.Errors)
-			}
-			if got := readAdoptSecondFile(t, fixture.metadataPath); got != before {
-				t.Fatal("recovery assignment changed metadata")
-			}
-			if _, err := os.Stat(fixture.backup); err != nil {
-				t.Fatalf("recovery assignment changed backup: %v", err)
-			}
-		})
+func TestAdoptRecoveryRejectsInapplicableAssignmentsExactly(t *testing.T) {
+	for _, assignment := range []string{"--content", "--source", "--path"} {
+		for _, jsonOutput := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/json=%t", assignment, jsonOutput), func(t *testing.T) {
+				local := "local"
+				fixture := writeAdoptRecoveryFixture(t, "pdf", "remote", &local, true, false)
+				value := "pdf=owner/repo"
+				switch assignment {
+				case "--path":
+					value = "pdf=skills/pdf"
+				case "--content":
+					value = "pdf=preserve"
+				}
+				before := readAdoptSecondFile(t, fixture.metadataPath)
+				var out, errOut bytes.Buffer
+				args := []string{"adopt", "pdf", "-p", "-y", assignment, value}
+				if jsonOutput {
+					args = append(args, "--json")
+				}
+				if code := Main(args, &out, &errOut); code != ExitUsage {
+					t.Fatalf("recovery %s exit = %d, stdout = %s, stderr = %s", assignment, code, out.String(), errOut.String())
+				}
+				want := fmt.Sprintf("%s is not applicable to %q", assignment, "pdf")
+				if jsonOutput {
+					var envelope adoptEnvelope
+					if err := json.Unmarshal(out.Bytes(), &envelope); err != nil {
+						t.Fatal(err)
+					}
+					if len(envelope.Errors) != 1 || envelope.Errors[0].Code != "inapplicable-input-key" || envelope.Errors[0].Message != want {
+						t.Fatalf("recovery %s errors = %+v, want %q", assignment, envelope.Errors, want)
+					}
+				} else if !strings.Contains(errOut.String(), want+"\n") || strings.Contains(errOut.String(), "interrupted replacement") {
+					t.Fatalf("recovery %s text = %q, want exact template", assignment, errOut.String())
+				}
+				if got := readAdoptSecondFile(t, fixture.metadataPath); got != before {
+					t.Fatal("recovery assignment changed metadata")
+				}
+				if _, err := os.Stat(fixture.backup); err != nil {
+					t.Fatalf("recovery assignment changed backup: %v", err)
+				}
+			})
+		}
 	}
 }

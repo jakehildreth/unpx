@@ -644,7 +644,11 @@ func recoverAdoptReplacementLocked(candidate *adoptCandidate, replacement adoptR
 			verifiedEntry, unpxRemains := verifiedUnpx.Skills[metadata.SkillName]
 			_, npxRemains := verifiedNpx.Skills[metadata.SkillName]
 			if !unpxRemains || npxRemains || !adoptLockEntriesEqual(verifiedEntry, expectedEntry) {
-				ownership = "unknown"
+				if npxRemains {
+					ownership = "dual-tracked"
+				} else {
+					ownership = "recorded"
+				}
 				return adoptRecoveryOutcome{ownership: ownership}, adoptRecoveryError(candidate, resolution, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: final ownership records are inconsistent", candidate.Selector()), "verify final ownership", errors.New("final ownership records are inconsistent"),
 					adoptInconsistency{Code: "ownership-record", Message: "final ownership records are inconsistent; backup preserved"})
 			}

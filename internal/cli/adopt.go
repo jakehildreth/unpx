@@ -295,21 +295,21 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 			key = candidate.Selector()
 		}
 		if decision, assigned := opts.contents[key]; assigned && decision != "replace" {
-			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--content %s is not applicable to interrupted replacement for %q", decision, key), nil), out, errOut)
+			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--content is not applicable to %q", key), nil), out, errOut)
 		}
 		sourceKey := candidate.Name
 		if _, ok := opts.sources[sourceKey]; !ok {
 			sourceKey = candidate.Selector()
 		}
 		if _, assigned := opts.sources[sourceKey]; assigned {
-			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--source is not applicable to interrupted replacement for %q", sourceKey), nil), out, errOut)
+			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--source is not applicable to %q", sourceKey), nil), out, errOut)
 		}
 		pathKey := candidate.Name
 		if _, ok := opts.paths[pathKey]; !ok {
 			pathKey = candidate.Selector()
 		}
 		if _, assigned := opts.paths[pathKey]; assigned {
-			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--path is not applicable to interrupted replacement for %q", pathKey), nil), out, errOut)
+			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--path is not applicable to %q", pathKey), nil), out, errOut)
 		}
 	}
 
