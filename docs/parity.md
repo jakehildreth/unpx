@@ -184,23 +184,40 @@ Behavior notes:
 - Missing agent binary → "not found" error naming the binary, exit 1.
 - Temp dir cleanup on success, error, and SIGINT (signal handler).
 
-## import
+## adopt (compatibility alias `import`)
 
 | Flag | Status | Notes |
 |---|---|---|
-| `-g` / `--global` | implemented | import only the upstream global lock |
-| `-p` / `--project` | implemented | import only the upstream project lock |
-| `-y` / `--yes` | implemented | accepted; import never prompts |
+| `[skills...]` positional | implemented | bare installed names or `<scope>:<origin>:<name>` selectors |
+| `-g` / `--global` | implemented | selects global scope; combine with `-p` for both |
+| `-p` / `--project` | implemented | selects project scope; combine with `-g` for both |
+| `--all` | implemented | selects every actionable discovered candidate; mutually exclusive with names |
+| `-y` / `--yes` | implemented | supplies only final confirmation outside an interactive terminal |
+| `--json` | implemented | one version-1 `adopt` envelope for success, usage errors, and runtime failures |
 
 Behavior notes:
 
-- import has no upstream counterpart; it is an unpx addition (SPEC.md M6).
-  It copies entries from the upstream locks into the unpx lock so `list`,
-  `update`, and `check` see npx skills installs.
-- Never writes upstream files; verified by a content-equality assertion in
-  `TestImportProjectV2`.
-- Idempotent: names the unpx lock already owns are skipped, so a second
-  import changes nothing (`TestImportIdempotent`).
-- Local upstream sources import with `mode: link` (upstream InstallMode).
-- Unknown upstream schema version → clear error naming the version, exit 1
-  (`TestImportUnknownVersion`); never a silent skip.
+- `adopt` is the primary command; `import` is a compatibility alias through
+  the same flow. Discovery preserves physical `(scope, origin, installed
+  name)` identity for npx and canonical untracked candidates. Untracked
+  source resolution is tracked as a follow-up gap.
+- Interactive runs provide scope choice, multi-select, a labeled plan, and
+  final confirmation. Noninteractive runs require explicit selection, scope,
+  and `-y`. Cancellation, declining, and no-candidate runs make no changes.
+- Npx adoption validates canonical content, writes the unpx record first,
+  then removes only the selected npx record with an upstream-compatible
+  mutex and raw-preserving writer. Unrelated records and unknown fields
+  survive. Unpx-only retries skip, dual tracking removes only npx, and
+  invalid canonical skills fail without ownership loss.
+- Both unpx locks use schema v2. `computedHash` and `remoteHash` are
+  independent whole-folder SHA-256 baselines; `agentHashes` records
+  independent agent copies. V1 locks convert in memory and emit v2 on the
+  next write without unrelated fetching or hashing.
+- Npx hashes are never copied. Adoption recomputes canonical and fetched
+  remote content with unpx's hash algorithm and accepts file or directory
+  `skillPath` values without rewriting source metadata. Local sources omit
+  `remoteHash`. Agent-specific installations remain untouched.
+- `UNPX_GITHUB_ARCHIVE_BASE_URL` can redirect GitHub archive fetches for
+  isolated execution. Credentials are never sent to non-GitHub hosts.
+- Unknown upstream or unpx schema versions fail loudly; locks are never
+  silently discarded.

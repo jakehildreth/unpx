@@ -52,6 +52,34 @@ func TestGitHubArchive(t *testing.T) {
 	}
 }
 
+func TestGitHubArchiveBaseURLDoesNotSendCredentials(t *testing.T) {
+	payload := tarGz(t, "repo-main", map[string]string{"SKILL.md": skillMD})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/owner/repo/tar.gz/main" {
+			t.Errorf("path = %q", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Errorf("authorization sent to fake host: %q", got)
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	t.Setenv("UNPX_GITHUB_ARCHIVE_BASE_URL", srv.URL)
+	t.Setenv("GITHUB_TOKEN", "must-not-leak")
+	originalClient := httpClient
+	httpClient = srv.Client()
+	defer func() { httpClient = originalClient }()
+
+	got, err := GitHubArchive("owner/repo", "main", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.RemoveAll(got.TempDir) }()
+	if _, err := os.Stat(filepath.Join(got.RootDir, "SKILL.md")); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // rewriteHostTransport rewrites any request's scheme+host to target, keeping
 // the path, so tests can exercise GitHub URL construction without DNS.
 type rewriteHostTransport struct {

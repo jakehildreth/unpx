@@ -15,7 +15,7 @@ import (
 // reached the command's flag parser and exited 2 with "unknown flag".
 func TestSubcommandHelpShortCircuits(t *testing.T) {
 	for _, helpFlag := range []string{"--help", "-h"} {
-		for _, cmd := range []string{"add", "remove", "rm", "list", "init", "update", "check", "find", "use", "import"} {
+		for _, cmd := range []string{"add", "remove", "rm", "list", "init", "update", "check", "find", "use", "adopt", "import"} {
 			t.Run(cmd+" "+helpFlag, func(t *testing.T) {
 				var out, errOut bytes.Buffer
 				code := Main([]string{cmd, helpFlag}, &out, &errOut)

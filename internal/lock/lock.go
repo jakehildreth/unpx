@@ -16,7 +16,7 @@ import (
 )
 
 // CurrentVersion is the unpx lock schema version this binary writes.
-const CurrentVersion = 1
+const CurrentVersion = 2
 
 // Mode records what was done on disk for a skill.
 type Mode string
@@ -31,17 +31,19 @@ const (
 
 // Entry is one skill in the lock. Field set per SPEC.md Lock Schema.
 type Entry struct {
-	Source       string   `json:"source"`
-	SourceURL    string   `json:"sourceUrl,omitempty"`
-	SourceType   string   `json:"sourceType"`
-	Ref          string   `json:"ref,omitempty"`
-	Commit       string   `json:"commit,omitempty"`
-	SkillPath    string   `json:"skillPath,omitempty"`
-	SkillName    string   `json:"skillName,omitempty"`
-	ComputedHash string   `json:"computedHash"`
-	InstallMode  string   `json:"installMode,omitempty"`
-	Agents       []string `json:"agents,omitempty"`
-	Mode         Mode     `json:"mode,omitempty"`
+	Source       string            `json:"source"`
+	SourceURL    string            `json:"sourceUrl,omitempty"`
+	SourceType   string            `json:"sourceType"`
+	Ref          string            `json:"ref,omitempty"`
+	Commit       string            `json:"commit,omitempty"`
+	SkillPath    string            `json:"skillPath,omitempty"`
+	SkillName    string            `json:"skillName,omitempty"`
+	ComputedHash string            `json:"computedHash"`
+	RemoteHash   string            `json:"remoteHash,omitempty"`
+	AgentHashes  map[string]string `json:"agentHashes,omitempty"`
+	InstallMode  string            `json:"installMode,omitempty"`
+	Agents       []string          `json:"agents,omitempty"`
+	Mode         Mode              `json:"mode,omitempty"`
 }
 
 // File is a lock file: a version and a name→entry map.
@@ -98,12 +100,53 @@ func Read(path string) (*File, error) {
 	if f.Skills == nil {
 		f.Skills = map[string]Entry{}
 	}
+	if probe.Version == 1 {
+		convertV1(&f)
+	}
 	return &f, nil
+}
+
+// convertV1 upgrades legacy records in memory without fetching or hashing.
+// Only a lowercase SHA-256 is trustworthy whole-folder evidence.
+func convertV1(f *File) {
+	f.Version = CurrentVersion
+	for name, entry := range f.Skills {
+		if !isWholeFolderHash(entry.ComputedHash) {
+			entry.ComputedHash = ""
+			entry.RemoteHash = ""
+			entry.AgentHashes = nil
+			f.Skills[name] = entry
+			continue
+		}
+		if entry.SourceType != "local" {
+			entry.RemoteHash = entry.ComputedHash
+		}
+		if entry.Mode == ModeCopy && len(entry.Agents) > 0 {
+			entry.AgentHashes = make(map[string]string, len(entry.Agents))
+			for _, agent := range entry.Agents {
+				entry.AgentHashes[agent] = entry.ComputedHash
+			}
+		}
+		f.Skills[name] = entry
+	}
+}
+
+func isWholeFolderHash(value string) bool {
+	if len(value) != 64 {
+		return false
+	}
+	for _, r := range value {
+		if (r < '0' || r > '9') && (r < 'a' || r > 'f') {
+			return false
+		}
+	}
+	return true
 }
 
 // Write serializes f atomically: marshal with sorted keys, write to a temp
 // file in the same directory, then rename over the target.
 func Write(path string, f *File) error {
+	f.Version = CurrentVersion
 	data, err := marshalSorted(f)
 	if err != nil {
 		return fmt.Errorf("marshal lock: %w", err)

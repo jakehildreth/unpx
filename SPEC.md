@@ -50,7 +50,7 @@ Run:   go run ./cmd/unpx
 cmd/unpx/           → main package
 internal/cli/       → command wiring, flags
 internal/lock/      → unpx lock read/write/migrate + version converters
-internal/uplock/    → upstream lock readers (read-only, separate package so read-only code is visibly distinct)
+internal/uplock/    → upstream lock readers plus adoption-only raw-preserving writer
 internal/source/    → source parsing (parity with upstream source-parser.ts)
 internal/fetch/     → HTTP archive / well-known / direct download
 internal/link/      → symlink / junction / copy / link modes
@@ -112,7 +112,7 @@ Follow the Go instructions in Jake's global config (Effective Go, Go Code Review
 - Adding a command or flag not in upstream.
 
 **Never:**
-- Write to any upstream file (`.skill-lock.json`, `skills-lock.json`).
+- Write to any upstream file (`.skill-lock.json`, `skills-lock.json`) outside `adopt`'s validated ownership transfer and rollback.
 - Commit secrets or tokens. Log tokens. Put tokens in URLs.
 - Skip the ownership check.
 - Wipe or silently discard any lock file.
@@ -132,7 +132,7 @@ Copies upstream's minimal, timestamp-free shape to minimize merge conflicts, min
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "skills": {
     "frontend-design": {
       "source": "vercel-labs/skills",
@@ -143,6 +143,7 @@ Copies upstream's minimal, timestamp-free shape to minimize merge conflicts, min
       "skillPath": "skills/frontend-design/SKILL.md",
       "skillName": "frontend-design-original",
       "computedHash": "sha256-of-installed-files",
+      "remoteHash": "sha256-of-fetched-remote-files",
       "agents": ["claude-code", "codex"],
       "mode": "symlink"
     }
@@ -153,7 +154,9 @@ Copies upstream's minimal, timestamp-free shape to minimize merge conflicts, min
 - `skillName` is present only when installed under `--rename` (the key is the installed name).
 - `agents`: which agent folders received links. Required so `remove` deletes exactly what was installed and `check` knows what to repair.
 - `mode`: what was done on disk — `symlink`, `junction`, or `copy`. Required so `update` keeps copies as copies and `check` can repair junctions after a project move.
-- `computedHash`: SHA-256 of the installed files (same algorithm as upstream's project lock), used to detect drift.
+- `computedHash`: whole-folder SHA-256 of canonical content, used as the local content baseline.
+- `remoteHash`: whole-folder SHA-256 of fetched remote content. Required for new remote-backed records and omitted for local sources and unresolved legacy entries.
+- `agentHashes`: whole-folder SHA-256 baselines for independent agent-specific copies. Links and junctions have no entries; omit the object when no independent copies exist.
 
 ### Global lock: `$XDG_STATE_HOME/unpx/.unpx-lock.json`, else `~/.agents/.unpx-lock.json`
 
@@ -161,7 +164,7 @@ Copies upstream's richer global shape, plus the same `agents` and `mode` fields:
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "skills": {
     "frontend-design": {
       "source": "vercel-labs/skills",
@@ -172,29 +175,32 @@ Copies upstream's richer global shape, plus the same `agents` and `mode` fields:
       "skillPath": "skills/frontend-design/SKILL.md",
       "skillName": "frontend-design-original",
       "skillFolderHash": "github-tree-sha",
+      "computedHash": "sha256-of-installed-files",
+      "remoteHash": "sha256-of-fetched-remote-files",
+      "agentHashes": {"claude-code": "sha256-of-independent-copy"},
       "installedAt": "2026-11-24T10:00:00Z",
       "updatedAt": "2026-11-24T10:00:00Z",
       "installMode": "copy",
       "agents": ["claude-code"],
-      "mode": "symlink"
+      "mode": "copy"
     }
   }
 }
 ```
 
-- `skillFolderHash` is the GitHub tree SHA (update detection), matching upstream's global lock.
+- `skillFolderHash` is retained upstream metadata; schema v2 drift decisions use `computedHash` and `remoteHash`, never the incompatible GitHub tree SHA.
 - `installMode: "copy"` is kept for upstream-field parity; `mode` is the authoritative record of what is on disk.
-- For local sources: `source` holds the original path, `skillPath` is omitted, and `mode: "link"` records that the store entry links back to the original folder.
+- For local sources: `source` holds the original path, `skillPath` and `remoteHash` are omitted, and `mode: "link"` records that the store entry links back to the original folder.
 
 ### Migration policy (interactive, with converters)
 
-- **Known older version:** migrate automatically via the in-binary converter. If the converter cannot fill a field without network access or missing files, ask the user before proceeding.
-- **Unknown newer version** (e.g. lock v2, binary understands v1): prompt interactively — upgrade unpx / abort / downgrade via converter if one exists. With `-y` or non-TTY, exit 1 with a clear message.
+- **Known older version:** migrate v1 in memory. Retain a nonempty 64-lowercase-hex whole-folder hash and seed applicable remote and independent-copy baselines; leave incompatible evidence unresolved. Emit v2 on the next write without unrelated fetching or hashing.
+- **Unknown newer version** (e.g. lock v3, binary understands v2): prompt interactively — upgrade unpx / abort / downgrade via converter if one exists. With `-y` or non-TTY, exit 1 with a clear message. Pre-v2 binaries likewise reject v2.
 - **Never wipe silently.** This is the opposite of upstream's global-lock behavior, by design (see Decision 3).
 
 ### Concurrency
 
-Every mutating command acquires a lockfile (`<lock>.lock`) with a **non-blocking** OS-level lock (`flock` / `LockFileEx` via `golang.org/x/sys`) before reading the lock, and holds it until the atomic write completes. If the lock is held, print "another unpx process is running" and exit 1. No waiting, no staleness logic.
+Every mutating command acquires a lockfile (`<lock>.lock`) with a **non-blocking** OS-level lock (`flock` / `LockFileEx` via `golang.org/x/sys`) before reading the lock, and holds it until the atomic write completes. If the lock is held, print "another unpx process is running" and exit 1. No waiting, no staleness logic. Adoption additionally acquires upstream's exclusive-create mutex in fixed unpx-then-npx order, re-reads both locks, writes unpx first, and removes npx ownership second.
 
 ---
 
@@ -292,8 +298,8 @@ The supported-agent table is generated from the vendored upstream source, like t
 |---|---|---|---|
 | 1 | Name | `unpx` | "npx without npm". `skills` conflicts with the Homebrew `skills` formula. Verified free on winget, Scoop, and GitHub (2026-11-24). Note: the GitHub **org** `unpx` exists; the repo is `jakehildreth/unpx`, never transferable to an `unpx` org. |
 | 2 | Language | Go, single static binary | No runtime. Cross-compiles from one runner. Charm TUI and go-git are available. |
-| 3 | Compatibility | Same CLI syntax as upstream. unpx keeps its own lock files, reads the upstream locks, and never writes them. | Upstream silently clears its global lock when it finds an invalid or old format. A write by unpx could cause users to lose their install records with no warning. |
-| 4 | Commands | `add`, `remove`, `list`, `update`, `check`, `find`, `use`, `init`, `import`, `help`, `version`, with upstream aliases | `sync` and `experimental_install` are excluded. |
+| 3 | Compatibility | Same CLI syntax as upstream. unpx keeps its own lock files and reads upstream locks. Only `adopt` writes them, using a raw-preserving writer and recoverable unpx-before-npx ownership transfer. | Upstream silently clears its global lock when it finds an invalid or old format. Adoption must retain unrelated records and unknown fields and never lose the last owner. |
+| 4 | Commands | `add`, `remove`, `list`, `update`, `check`, `find`, `use`, `init`, `adopt`, `help`, `version`, with upstream aliases and `import` as the adoption compatibility alias | `sync` and `experimental_install` are excluded. |
 | 5 | Agent paths | Table generated at build time and embedded, plus the M8 watch job | Offline and deterministic. Upstream `agents.ts` gets 3 to 10 commits per month. |
 | 6 | Fetching | HTTP archives, well-known, and direct downloads first. go-git fallback later. | No `git` needed for GitHub or plain-HTTP sources. The fallback adds onto the HTTP path with no rework. |
 | 7 | Linking | Same as upstream: Windows junction (absolute target), otherwise a relative symlink. `--copy` flag. `check` repairs broken links. | Parity, and no admin rights needed on Windows. |
@@ -325,7 +331,7 @@ Work through the milestones in order. Each milestone ends on its completion crit
 ### M1. Core model
 - **Agent table.** Generate a Go source file from the vendored `gen/upstream/agents.ts` (79 agents: name, project skills dir, global skills dir, detection rule, universal flag). Commit both the generator script and its output. The binary embeds the table, and nothing is fetched at runtime.
 - **unpx lock files** per Lock Schema: read, write, atomic write, lockfile concurrency, version converters.
-- **Upstream lock readers** (read-only, `internal/uplock`):
+- **Upstream lock readers and adoption-only writer** (`internal/uplock`):
   - Global `~/.agents/.skill-lock.json` (or `$XDG_STATE_HOME/skills/.skill-lock.json`), schema v3.
   - Project `skills-lock.json`, schema v1 and v2.
 
@@ -361,11 +367,13 @@ Work through the milestones in order. Each milestone ends on its completion crit
 
 **Done when:** the parity table is complete for these commands and tested. Use a fake HTTP server; tests never call skills.sh.
 
-### M6. `import`
-- Runs at any time, as often as needed. Copies entries from the upstream locks into the unpx lock. Does not move or rewrite skill files. Never writes upstream files.
+### M6. `adopt` (compatibility alias `import`)
+- Discovers npx-tracked and canonical untracked candidates with physical `(scope, origin, installed name)` identity. `import` routes through the same flow.
+- Transfers npx ownership with staged validation, fixed mutex order, unpx-first writes, npx removal second, and observed-state rollback. Does not rewrite canonical content or agent-specific installations during npx adoption.
+- Emits schema v2 local, remote, and independent-copy baselines. Recomputes hashes with unpx's whole-folder algorithm instead of copying npx hashes.
 - An unknown upstream schema version is an error with a clear message. Never fails silently.
 
-**Done when:** tests import fixtures for global v3 and project v1/v2, and a second import changes nothing.
+**Done when:** tests cover global v3 and project v1/v2 adoption, idempotent retry, dual-track reconciliation, invalid canonical failure, rollback, and exact text/JSON output.
 
 ### M7. Distribution
 - Release workflow builds six targets: windows, darwin, linux × amd64, arm64.
@@ -390,14 +398,14 @@ Work through the milestones in order. Each milestone ends on its completion crit
 2. `docs/parity.md` covers every in-scope command, flag, and alias as implemented or excluded-with-reason.
 3. CI green on all three OS runners, race detector on.
 4. A tagged release produces 6 attested binaries; install scripts verify SHA-256 on a clean machine per OS family.
-5. `unpx` never writes upstream files, never wipes a lock, never sends telemetry.
+5. Outside adoption's recoverable ownership transfer, `unpx` never writes upstream files. It never wipes a lock or sends telemetry.
 
 ## Out of Scope (Deferred)
 
 - `sync` / `experimental_sync`: reads `package.json` and `node_modules`, tied to npm.
 - `experimental_install` / `--frozen-lockfile`: experimental upstream, lock format changed 2026-11-11.
 - Telemetry of any kind.
-- Writes to any upstream file.
+- Writes to upstream files outside adoption's validated ownership transfer and rollback.
 - Package-manager manifests (winget, Homebrew, Scoop) in v1.
 - go-git fallback for generic git URLs and self-hosted servers (GitLab, Gitea, Azure DevOps).
 - `--subagent` flag (Eve subagent machinery).
@@ -421,11 +429,11 @@ None. Section 5 of the previous draft (assumptions) is fully resolved: flags/ali
 | `remove --all` | Its lock only | Ignores them. |
 | `add` with the same name | Not verified | Probably overwrites. Verify this, and record the result in `docs/parity.md`. |
 
-### Upstream lock files (read-only)
+### Upstream lock files (adoption-only writes)
 
 - **Global:** `src/skill-lock.ts`. `$XDG_STATE_HOME/skills/.skill-lock.json`, else `~/.agents/.skill-lock.json`. `CURRENT_VERSION = 3`. New optional entry fields still arrive (`installMode`, `commit`, rename). Parse unknown fields without failing.
 - **Project:** `src/local-lock.ts`. `skills-lock.json` in the project root. v2 since 2026-11-11; v1 is migrated. Most volatile upstream file (~450 lines changed since September).
-- Upstream clears the global lock on invalid JSON or an old version. This is the reason unpx never writes it.
+- Upstream clears the global lock on invalid JSON or an old version. Adoption therefore writes only through the raw-preserving, upstream-mutex-compatible ownership transaction; every other command remains read-only.
 
 ### Fetching
 

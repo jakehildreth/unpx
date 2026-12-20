@@ -230,6 +230,15 @@ func updateScope(global bool, opts *updateOptions, out io.Writer, checkOnly bool
 			return outdated, fmt.Errorf("update %s: %w", name, err)
 		}
 		entry.ComputedHash = newHash
+		if entry.SourceType != string(source.TypeLocal) {
+			entry.RemoteHash = newHash
+		}
+		if entry.Mode == lock.ModeCopy {
+			entry.AgentHashes = make(map[string]string, len(entry.Agents))
+			for _, agent := range entry.Agents {
+				entry.AgentHashes[agent] = newHash
+			}
+		}
 		lk.Skills[name] = entry
 		if err := lock.Write(lp, lk); err != nil {
 			return outdated, err

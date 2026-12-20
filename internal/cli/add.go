@@ -905,6 +905,15 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 		Agents:       installedAgents,
 		Mode:         lock.Mode(usedMode),
 	}
+	if fs.src.Type != source.TypeLocal {
+		entry.RemoteHash = hash
+	}
+	if usedMode == link.ModeCopy {
+		entry.AgentHashes = make(map[string]string, len(installedAgents))
+		for _, agent := range installedAgents {
+			entry.AgentHashes[agent] = hash
+		}
+	}
 	if opts.rename != "" {
 		entry.SkillName = skillFrontmatterName(root)
 	}
