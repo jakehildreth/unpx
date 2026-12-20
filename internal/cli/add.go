@@ -976,8 +976,8 @@ const (
 	stagingMarkerContent = "unpx:incomplete-staging:v1\n"
 )
 
-// stageSkillForInstall leaves positive ownership evidence until the copy is
-// complete. An interrupted copy is distinguishable from user content.
+// stageSkillForInstall leaves a sibling ownership marker until the copy is
+// complete, outside the skill payload namespace.
 func stageSkillForInstall(root, storeDir string) (string, error) {
 	if err := os.MkdirAll(storeDir, 0o755); err != nil {
 		return "", err
@@ -986,11 +986,12 @@ func stageSkillForInstall(root, storeDir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("create staging dir: %w", err)
 	}
+	marker := tmp + stagingMarkerName
 	fail := func(err error) (string, error) {
 		_ = os.RemoveAll(tmp)
+		_ = os.Remove(marker)
 		return "", err
 	}
-	marker := filepath.Join(tmp, stagingMarkerName)
 	if err := os.WriteFile(marker, []byte(stagingMarkerContent), 0o600); err != nil {
 		return fail(fmt.Errorf("mark staging dir: %w", err))
 	}

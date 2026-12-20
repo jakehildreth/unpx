@@ -134,9 +134,11 @@ Behavior notes:
   Replace installs fetched remote content and converges both baselines;
   preserve leaves canonical bytes unchanged and acknowledges current local
   and fetched remote hashes. Ordinary `-y` supplies no decision. Canonical
-  content is rehashed and reclassified immediately before replacement or
-  acknowledgment; concurrent edits block replacement, and preserve uses the
-  fresh hash.
+  content is rehashed and reclassified before acknowledgment and again after
+  staging immediately before deletion; concurrent edits block replacement,
+  and preserve uses the fresh hash. Explicit replace restores an initially
+  missing remote-backed canonical skill only while it remains absent;
+  reappearance requires a fresh decision.
 - **Legacy reconciliation:** selected unresolved entries establish baselines
   automatically only when current canonical and remote content match.
   Differences require resolution; unavailable content fails loudly. Check may
@@ -149,9 +151,10 @@ Behavior notes:
 - **check repairs:** broken agent symlinks/junctions whose target is missing
   are re-linked from the store (verified by `TestCheckRepairsBrokenLink`;
   the Windows junction case shares `link.Install`).
-- **Stray removal:** staging copies carry an unpx marker until copying
-  completes. Check deletes a `.staging-*` directory only when that exact
-  marker proves an interrupted unpx copy and no valid skill exists. Valid
+- **Stray removal:** staging copies carry a sibling unpx marker until copying
+  completes, outside the copied skill namespace. Check deletes a `.staging-*`
+  directory only when that exact marker proves an interrupted unpx copy and
+  no valid skill exists. Valid
   skills, upstream-owned entries, and unmarked user directories with staging
   names survive. Safe link/junction repair is unchanged. Regression tests:
   `TestCheckKeepsCanonicalUntrackedSkill`,

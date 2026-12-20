@@ -191,9 +191,20 @@ func fakeRepoServer(t *testing.T, skillMD string) *httptest.Server {
 
 func hashUpdateContent(t *testing.T, skillMD string) string {
 	t.Helper()
+	return hashUpdateFiles(t, map[string]string{"SKILL.md": skillMD})
+}
+
+func hashUpdateFiles(t *testing.T, files map[string]string) string {
+	t.Helper()
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(skillMD), 0o644); err != nil {
-		t.Fatal(err)
+	for name, content := range files {
+		path := filepath.Join(dir, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
 	hash, err := computeHash(dir)
 	if err != nil {
@@ -742,6 +753,158 @@ func TestUpdateNormalizesLegacySkillPath(t *testing.T) {
 	}
 }
 
+func TestReinstallSkillGuardsCanonicalAfterStaging(t *testing.T) {
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	concurrent := "---\nname: pdf\ndescription: concurrent\n---\n\n# edit after staging\n"
+	tests := []struct {
+		name            string
+		initiallyAbsent bool
+		resolution      string
+	}{
+		{name: "edit existing canonical"},
+		{name: "missing canonical reappears", initiallyAbsent: true, resolution: "replace"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			storeDir := filepath.Join(proj, ".agents", "skills")
+			canonicalDir := filepath.Join(storeDir, "pdf")
+			if tt.initiallyAbsent {
+				if err := os.RemoveAll(canonicalDir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := lk.Skills["pdf"]
+			fetchedRoot := t.TempDir()
+			if err := os.WriteFile(filepath.Join(fetchedRoot, "SKILL.md"), []byte(changed), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			inspection := &updateInspection{
+				state: updateRemote, currentHash: entry.ComputedHash,
+				remoteHash: hashUpdateContent(t, changed), fetchedRoot: fetchedRoot,
+				canonicalAbsent: tt.initiallyAbsent,
+			}
+			if tt.initiallyAbsent {
+				inspection.state = updateContentConflict
+				inspection.currentHash = ""
+			}
+			work := updateWork{name: "pdf", entry: entry, inspection: inspection, resolution: tt.resolution}
+
+			_, err = reinstallSkill(&work, storeDir, false, func() error {
+				if err := os.MkdirAll(canonicalDir, 0o755); err != nil {
+					return err
+				}
+				return os.WriteFile(filepath.Join(canonicalDir, "SKILL.md"), []byte(concurrent), 0o644)
+			})
+			if err == nil {
+				t.Fatal("replacement succeeded after canonical content changed during staging")
+			}
+			data, err := os.ReadFile(filepath.Join(canonicalDir, "SKILL.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != concurrent {
+				t.Errorf("post-staging edit was overwritten: %q", data)
+			}
+		})
+	}
+}
+
+func TestUpdateReplaceRestoresMissingCanonical(t *testing.T) {
+	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+	canonicalDir := filepath.Join(proj, ".agents", "skills", "pdf")
+	if err := os.RemoveAll(canonicalDir); err != nil {
+		t.Fatal(err)
+	}
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	srv := fakeRepoServer(t, changed)
+	defer stubFetchClient(srv)()
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"update", "-y", "-p", "--content", "pdf=replace"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	data, err := os.ReadFile(filepath.Join(canonicalDir, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != changed {
+		t.Errorf("restored canonical content = %q", data)
+	}
+	lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := lk.Skills["pdf"]
+	wantHash := hashUpdateContent(t, changed)
+	if entry.ComputedHash != wantHash || entry.RemoteHash != wantHash {
+		t.Errorf("restored baselines = local %q remote %q, want %q", entry.ComputedHash, entry.RemoteHash, wantHash)
+	}
+}
+
+func TestUpdatePreservesStagingMarkerPayload(t *testing.T) {
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	tests := []struct {
+		name         string
+		collision    string
+		collisionDir bool
+	}{
+		{name: "file", collision: ".unpx-staging"},
+		{name: "directory", collision: ".unpx-staging/nested.txt", collisionDir: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			files := map[string]string{"SKILL.md": changed, tt.collision: "remote payload"}
+			payload := tarGzForAdd(t, "repo-main", files)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(payload)
+			}))
+			defer srv.Close()
+			defer stubFetchClient(srv)()
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+			}
+			canonicalDir := filepath.Join(proj, ".agents", "skills", "pdf")
+			data, err := os.ReadFile(filepath.Join(canonicalDir, filepath.FromSlash(tt.collision)))
+			if err != nil {
+				t.Fatalf("read installed collision payload: %v", err)
+			}
+			if string(data) != "remote payload" {
+				t.Errorf("collision payload = %q", data)
+			}
+			if tt.collisionDir {
+				info, err := os.Stat(filepath.Join(canonicalDir, ".unpx-staging"))
+				if err != nil || !info.IsDir() {
+					t.Errorf("collision directory was not preserved: info=%v err=%v", info, err)
+				}
+			}
+			wantHash := hashUpdateFiles(t, files)
+			actualHash, err := computeHash(canonicalDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if actualHash != wantHash {
+				t.Errorf("installed hash = %q, want %q", actualHash, wantHash)
+			}
+			lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := lk.Skills["pdf"]
+			if entry.ComputedHash != wantHash || entry.RemoteHash != wantHash {
+				t.Errorf("recorded baselines = local %q remote %q, want %q", entry.ComputedHash, entry.RemoteHash, wantHash)
+			}
+		})
+	}
+}
+
 func TestUpdateRejectsLegacySkillPathTraversal(t *testing.T) {
 	outside, err := os.MkdirTemp("", "unpx-outside-")
 	if err != nil {
@@ -992,7 +1155,7 @@ func TestCheckStagingOwnershipAndCompleteness(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(valid, "SKILL.md"), []byte(testSkillMD), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(valid, ".unpx-staging"), []byte(marker), 0o600); err != nil {
+	if err := os.WriteFile(valid+".unpx-staging", []byte(marker), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
@@ -1000,7 +1163,7 @@ func TestCheckStagingOwnershipAndCompleteness(t *testing.T) {
 	if err := os.MkdirAll(upstream, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(upstream, ".unpx-staging"), []byte(marker), 0o600); err != nil {
+	if err := os.WriteFile(upstream+".unpx-staging", []byte(marker), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	up := `{"version":2,"skills":{".staging-upstream":{"source":"owner/repo","sourceType":"github","computedHash":"abc"}}}`
@@ -1020,7 +1183,7 @@ func TestCheckStagingOwnershipAndCompleteness(t *testing.T) {
 	if err := os.MkdirAll(incomplete, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(incomplete, ".unpx-staging"), []byte(marker), 0o600); err != nil {
+	if err := os.WriteFile(incomplete+".unpx-staging", []byte(marker), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(incomplete, "partial"), []byte("interrupted copy"), 0o644); err != nil {
@@ -1041,6 +1204,9 @@ func TestCheckStagingOwnershipAndCompleteness(t *testing.T) {
 	}
 	if _, err := os.Stat(incomplete); !os.IsNotExist(err) {
 		t.Errorf("provably unpx-owned incomplete artifact still present (err = %v)", err)
+	}
+	if _, err := os.Stat(incomplete + ".unpx-staging"); !os.IsNotExist(err) {
+		t.Errorf("incomplete artifact metadata still present (err = %v)", err)
 	}
 }
 

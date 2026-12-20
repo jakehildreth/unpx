@@ -55,12 +55,13 @@ const (
 )
 
 type updateInspection struct {
-	state       updateSkillState
-	currentHash string
-	remoteHash  string
-	fetchedRoot string
-	cleanup     func()
-	reconcile   bool
+	state           updateSkillState
+	currentHash     string
+	remoteHash      string
+	fetchedRoot     string
+	cleanup         func()
+	reconcile       bool
+	canonicalAbsent bool
 }
 
 // parseUpdateArgs parses argv for update and check.
@@ -342,14 +343,8 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 		entry := work.entry
 		inspection := work.inspection
 		if !checkOnly || inspection.reconcile {
-			changed, err := refreshUpdateWork(&work, p.storeDir)
-			if err != nil {
+			if err := guardUpdateWork(&work, p.storeDir, updateAction(checkOnly)); err != nil {
 				_, _ = fmt.Fprintf(out, "  x failed to %s %s: %v\n", updateAction(checkOnly), work.name, err)
-				failed++
-				continue
-			}
-			if changed && !inspection.reconcile && work.resolution != "preserve" {
-				_, _ = fmt.Fprintf(out, "  x failed to %s %s: canonical content changed during %s; rerun\n", updateAction(checkOnly), work.name, updateAction(checkOnly))
 				failed++
 				continue
 			}
@@ -387,7 +382,7 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 			}
 		} else {
 			_, _ = fmt.Fprintf(out, "Updating %s…\n", work.name)
-			agentHashes, err := reinstallSkill(work.name, entry, inspection.fetchedRoot, p.storeDir, p.global)
+			agentHashes, err := reinstallSkill(&work, p.storeDir, p.global, nil)
 			if err != nil {
 				_, _ = fmt.Fprintf(out, "  x failed to update %s: %v\n", work.name, err)
 				failed++
@@ -516,17 +511,48 @@ func updateAction(checkOnly bool) string {
 	return "update"
 }
 
-// refreshUpdateWork rehashes and reclassifies canonical content after all
-// interactive decisions, immediately before a write or acknowledgment.
+func guardUpdateWork(work *updateWork, storeDir, action string) error {
+	changed, err := refreshUpdateWork(work, storeDir)
+	if err != nil {
+		return err
+	}
+	if changed && !work.inspection.reconcile && work.resolution != "preserve" {
+		return fmt.Errorf("canonical content changed during %s; rerun", action)
+	}
+	return nil
+}
+
+// refreshUpdateWork rehashes and reclassifies canonical content before an
+// acknowledgment and again after staging immediately before replacement.
 func refreshUpdateWork(work *updateWork, storeDir string) (bool, error) {
 	currentHash, err := hashCanonicalSkill(storeDir, work.name)
+	inspection := work.inspection
+	if errors.Is(err, os.ErrNotExist) {
+		if work.resolution == "preserve" {
+			return false, fmt.Errorf("canonical content is unavailable: %w", err)
+		}
+		if inspection.canonicalAbsent && work.resolution == "replace" {
+			return false, nil
+		}
+		if inspection.canonicalAbsent {
+			return false, fmt.Errorf("canonical content is unavailable: %w", err)
+		}
+		inspection.canonicalAbsent = true
+		inspection.currentHash = ""
+		if work.entry.SourceType == string(source.TypeLocal) {
+			classifyLocalContent(work.entry, inspection)
+		} else {
+			classifyRemoteContent(work.entry, inspection, err)
+		}
+		return true, nil
+	}
 	if err != nil {
 		return false, fmt.Errorf("rehash canonical content: %w", err)
 	}
-	inspection := work.inspection
-	if currentHash == inspection.currentHash {
+	if currentHash == inspection.currentHash && !inspection.canonicalAbsent {
 		return false, nil
 	}
+	inspection.canonicalAbsent = false
 	inspection.currentHash = currentHash
 	if work.entry.SourceType == string(source.TypeLocal) {
 		classifyLocalContent(work.entry, inspection)
@@ -595,6 +621,7 @@ func inspectSkillForUpdate(name string, entry lock.Entry, storeDir string) (*upd
 	inspection := &updateInspection{state: updateCurrent}
 	currentHash, currentErr := hashCanonicalSkill(storeDir, name)
 	inspection.currentHash = currentHash
+	inspection.canonicalAbsent = errors.Is(currentErr, os.ErrNotExist)
 
 	if entry.SourceType == string(source.TypeLocal) {
 		if currentErr != nil {
@@ -666,17 +693,26 @@ func inspectSkillForUpdate(name string, entry lock.Entry, storeDir string) (*upd
 	return inspection, nil
 }
 
-// reinstallSkill replaces the store entry and re-links every agent dir per
-// the lock entry's recorded mode (copies stay copies).
-func reinstallSkill(name string, entry lock.Entry, fetchedRoot, storeDir string, global bool) (map[string]string, error) {
+// reinstallSkill stages first, then guards canonical content immediately
+// before deletion. afterStaging is the deterministic concurrent-edit seam.
+func reinstallSkill(work *updateWork, storeDir string, global bool, afterStaging func() error) (map[string]string, error) {
+	name := work.name
+	entry := work.entry
 	storePath := filepath.Join(storeDir, name)
 
-	// Stage, rename into place (Failure Atomicity).
-	tmp, err := stageSkillForInstall(fetchedRoot, storeDir)
+	tmp, err := stageSkillForInstall(work.inspection.fetchedRoot, storeDir)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
+	if afterStaging != nil {
+		if err := afterStaging(); err != nil {
+			return nil, err
+		}
+	}
+	if err := guardUpdateWork(work, storeDir, "update"); err != nil {
+		return nil, err
+	}
 	if err := os.RemoveAll(storePath); err != nil {
 		return nil, err
 	}
@@ -747,7 +783,7 @@ func provableIncompleteStaging(dir string) bool {
 	if err != nil || valid {
 		return false
 	}
-	marker, err := os.ReadFile(filepath.Join(dir, stagingMarkerName))
+	marker, err := os.ReadFile(dir + stagingMarkerName)
 	return err == nil && string(marker) == stagingMarkerContent
 }
 
@@ -773,6 +809,9 @@ func repairScope(lk *lock.File, storeDir string, global bool, out io.Writer) err
 		_, _ = fmt.Fprintf(out, "  - removing incomplete staging %s\n", e.Name())
 		if err := os.RemoveAll(dir); err != nil {
 			return fmt.Errorf("remove incomplete staging %s: %w", e.Name(), err)
+		}
+		if err := os.Remove(dir + stagingMarkerName); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove staging metadata for %s: %w", e.Name(), err)
 		}
 	}
 
