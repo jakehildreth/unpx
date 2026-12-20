@@ -102,7 +102,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 
 	manualSource, manual := sourceAssignments[candidate.Selector()]
 	pathFilter := pathAssignments[candidate.Selector()]
-	displayName := skillDisplayName(candidate.CanonicalPath)
+	displayName := adoptSkillDefinitionName(candidate.CanonicalPath, adoptReadFile)
 	var sources []*adoptRemoteSource
 	if manual {
 		sources = append(sources, fetchAdoptRemoteSource(candidate, manualSource, fetchOpts))
@@ -112,7 +112,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 			return adoptResolution{}, &adoptError{
 				Code:    "source-search-failed",
 				Message: fmt.Sprintf("skills.sh search failed for %q: %s", candidate.Selector(), searchErrorCause(err)),
-				Details: map[string]any{},
+				Details: adoptSourceDetails(lock.Entry{SkillPath: pathFilter}),
 			}
 		}
 		bySource := make(map[string]*adoptRemoteSource)
@@ -135,7 +135,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 			return adoptResolution{}, &adoptError{
 				Code:    "source-not-found",
 				Message: fmt.Sprintf("no skills.sh source found for %q; use --source <skill>=<owner/repo>", candidate.Selector()),
-				Details: map[string]any{},
+				Details: adoptSourceDetails(lock.Entry{SkillPath: pathFilter}),
 			}
 		}
 		for _, remote := range bySource {
@@ -158,6 +158,10 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 			}
 			paths = append(paths, adoptResolution{Source: remote.Source, SourceURL: remote.SourceURL, Path: path.Path, Hash: path.Hash})
 		}
+	}
+	representedSources := make(map[string]bool)
+	for _, path := range paths {
+		representedSources[path.Source] = true
 	}
 	var matches []adoptResolution
 	for _, path := range paths {
@@ -196,12 +200,12 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 		if len(paths) == 1 {
 			return adoptResolution{}, adoptContentRequired(candidate, paths[0])
 		}
-		if len(paths) > 1 && len(sources) == 1 {
-			return adoptResolution{}, adoptSourceAmbiguous(candidate, sources[0].Source, pathFilter)
+		if len(paths) > 1 && len(representedSources) == 1 {
+			return adoptResolution{}, adoptSourceAmbiguous(candidate, paths[0].Source, pathFilter)
 		}
 	}
 	if len(sources) > 1 || len(failures) > 0 {
-		return adoptResolution{}, adoptSourceRequired(candidate)
+		return adoptResolution{}, adoptSourceRequired(candidate, pathFilter)
 	}
 	if len(paths) > 1 {
 		return adoptResolution{}, adoptPathRequired(candidate, sources[0].Source)
@@ -236,7 +240,21 @@ func resolveAdoptInteractiveSources(candidate *adoptCandidate, sources []*adoptR
 		if len(failures) > 0 {
 			return adoptResolution{}, failures[0]
 		}
-		return adoptResolution{}, adoptRemoteDiscoveryError(candidate, "", errors.New("installed skill not found"))
+		sourceName := ""
+		for _, remote := range sources {
+			if remote.Err != nil {
+				continue
+			}
+			if sourceName != "" {
+				sourceName = ""
+				break
+			}
+			sourceName = remote.Source
+		}
+		if pathFilter != "" {
+			return adoptResolution{}, adoptPathNotFound(candidate, sourceName, pathFilter)
+		}
+		return adoptResolution{}, adoptRemoteDiscoveryError(candidate, sourceName, errors.New("installed skill not found"))
 	}
 	if len(usable) == 1 && len(failures) == 0 {
 		return resolveAdoptInteractivePaths(candidate, usable[0], localHash, pathFilter, picker)
@@ -267,7 +285,7 @@ func resolveAdoptInteractiveSources(candidate *adoptCandidate, sources []*adoptR
 			return resolveAdoptInteractivePaths(candidate, remote, localHash, pathFilter, picker)
 		}
 	}
-	return adoptResolution{}, adoptSourceRequired(candidate)
+	return adoptResolution{}, adoptSourceRequired(candidate, pathFilter)
 }
 
 func resolveAdoptInteractiveManualChoice(candidate *adoptCandidate, localHash, pathFilter string, fetchOpts fetch.Options, picker adoptPicker) (adoptResolution, *adoptError) {
@@ -384,6 +402,17 @@ func adoptPreserveErrorPath(err *adoptError, path string) {
 	}
 }
 
+func adoptSkillDefinitionName(dir string, readFile func(string) ([]byte, error)) string {
+	if skillFile, ok := findListSkillFile(dir); ok {
+		if data, err := readFile(skillFile); err == nil {
+			if name, valid := parseListSkillDefinition(string(data)); valid {
+				return name
+			}
+		}
+	}
+	return filepath.Base(dir)
+}
+
 func adoptPathMatchesFilter(candidatePath, pathFilter string) bool {
 	if pathFilter == "" || pathFilter == "." {
 		return true
@@ -463,9 +492,9 @@ func fetchAdoptRemoteSource(candidate *adoptCandidate, rawSource string, fetchOp
 		remote.Err = adoptRemoteDiscoveryError(candidate, remote.Source, err)
 		return remote
 	}
-	displayName := skillDisplayName(candidate.CanonicalPath)
+	displayName := adoptSkillDefinitionName(candidate.CanonicalPath, adoptReadFile)
 	for _, dir := range discoverSkillDirsForAdoption(root) {
-		if skillDisplayName(dir) != displayName {
+		if adoptSkillDefinitionName(dir, os.ReadFile) != displayName {
 			continue
 		}
 		rel, err := filepath.Rel(root, dir)
@@ -499,11 +528,11 @@ func adoptRemoteDiscoveryError(candidate *adoptCandidate, sourceName string, err
 	}
 }
 
-func adoptSourceRequired(candidate *adoptCandidate) *adoptError {
+func adoptSourceRequired(candidate *adoptCandidate, path string) *adoptError {
 	return &adoptError{
 		Code:    "source-required",
 		Message: fmt.Sprintf("source selection required for %q; use --source <skill>=<owner/repo>", candidate.Selector()),
-		Details: map[string]any{},
+		Details: adoptSourceDetails(lock.Entry{SkillPath: path}),
 	}
 }
 

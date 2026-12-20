@@ -533,6 +533,10 @@ func discoverSkillDirsWithNamePolicy(root string, fullDepth, deduplicateNames, u
 		return nil
 	}
 	root = realRoot
+	definitionExists := hasSkillMDWithinRoot
+	if unrestricted {
+		definitionExists = hasAdoptSkillMDWithinRoot
+	}
 
 	var dirs []string
 	seen := make(map[string]bool)
@@ -554,7 +558,7 @@ func discoverSkillDirsWithNamePolicy(root string, fullDepth, deduplicateNames, u
 		}
 	}
 
-	if hasSkillMDWithinRoot(root, realRoot) {
+	if definitionExists(root, realRoot) {
 		appendDirs([]string{root})
 		if !fullDepth {
 			return dirs
@@ -581,11 +585,11 @@ func discoverSkillDirsWithNamePolicy(root string, fullDepth, deduplicateNames, u
 		if i > 0 || searchPathIsContainer {
 			maxDepth = 3
 		}
-		appendDirs(collectSkillDirs(dir, maxDepth, 1, realRoot))
+		appendDirs(collectSkillDirs(dir, maxDepth, 1, realRoot, definitionExists))
 	}
 	if len(dirs) == 0 || fullDepth {
 		if unrestricted {
-			appendDirs(findFallbackSkillDirsWithLimit(root, 0, realRoot, -1))
+			appendDirs(findFallbackSkillDirsWithLimit(root, 0, realRoot, -1, definitionExists))
 		} else {
 			appendDirs(findFallbackSkillDirs(root, 0, realRoot))
 		}
@@ -678,7 +682,7 @@ func resolveRealCase(root, relPath, realRoot string) (string, bool) {
 
 // collectSkillDirs walks a priority container to maxDepth. A directory with
 // SKILL.md is a leaf; skipped containers are not descended into.
-func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string {
+func collectSkillDirs(dir string, maxDepth, depth int, realRoot string, definitionExists func(string, string) bool) []string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return nil
@@ -691,7 +695,7 @@ func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string
 		}
 		child := filepath.Join(dir, entry.Name())
 		if hasSkillMD(child) {
-			if hasSkillMDWithinRoot(child, realRoot) {
+			if definitionExists(child, realRoot) {
 				dirs = append(dirs, child)
 			}
 			continue
@@ -699,17 +703,17 @@ func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string
 		if depth >= maxDepth || containerSkipDirs[entry.Name()] {
 			continue
 		}
-		dirs = append(dirs, collectSkillDirs(child, maxDepth, depth+1, realRoot)...)
+		dirs = append(dirs, collectSkillDirs(child, maxDepth, depth+1, realRoot, definitionExists)...)
 	}
 	return dirs
 }
 
 // findFallbackSkillDirs reproduces upstream's depth-five recursive fallback.
 func findFallbackSkillDirs(dir string, depth int, realRoot string) []string {
-	return findFallbackSkillDirsWithLimit(dir, depth, realRoot, 5)
+	return findFallbackSkillDirsWithLimit(dir, depth, realRoot, 5, hasSkillMDWithinRoot)
 }
 
-func findFallbackSkillDirsWithLimit(dir string, depth int, realRoot string, maxDepth int) []string {
+func findFallbackSkillDirsWithLimit(dir string, depth int, realRoot string, maxDepth int, definitionExists func(string, string) bool) []string {
 	if maxDepth >= 0 && depth > maxDepth {
 		return nil
 	}
@@ -719,14 +723,14 @@ func findFallbackSkillDirsWithLimit(dir string, depth int, realRoot string, maxD
 	}
 
 	var dirs []string
-	if hasSkillMDWithinRoot(dir, realRoot) {
+	if definitionExists(dir, realRoot) {
 		dirs = append(dirs, dir)
 	}
 	for _, entry := range entries {
 		if !entry.IsDir() || fallbackSkipDirs[entry.Name()] {
 			continue
 		}
-		dirs = append(dirs, findFallbackSkillDirsWithLimit(filepath.Join(dir, entry.Name()), depth+1, realRoot, maxDepth)...)
+		dirs = append(dirs, findFallbackSkillDirsWithLimit(filepath.Join(dir, entry.Name()), depth+1, realRoot, maxDepth, definitionExists)...)
 	}
 	return dirs
 }
@@ -752,6 +756,21 @@ func realPathWithinRoot(realRoot, path string) (string, bool) {
 func hasSkillMD(dir string) bool {
 	info, err := os.Stat(filepath.Join(dir, "SKILL.md"))
 	return err == nil && !info.IsDir()
+}
+
+// hasAdoptSkillMDWithinRoot accepts the same case-insensitive definition names
+// as canonical adoption validation without changing add traversal semantics.
+func hasAdoptSkillMDWithinRoot(dir, realRoot string) bool {
+	skillFile, ok := findListSkillFile(dir)
+	if !ok {
+		return false
+	}
+	realSkillMD, ok := realPathWithinRoot(realRoot, skillFile)
+	if !ok {
+		return false
+	}
+	info, err := os.Stat(realSkillMD)
+	return err == nil && info.Mode().IsRegular()
 }
 
 // hasSkillMDWithinRoot checks the resolved SKILL.md before any later parse.
