@@ -192,6 +192,8 @@ Behavior notes:
 | `-g` / `--global` | implemented | selects global scope; combine with `-p` for both |
 | `-p` / `--project` | implemented | selects project scope; combine with `-g` for both |
 | `--all` | implemented | selects every actionable discovered candidate; mutually exclusive with names |
+| `--source <skill>=<owner/repo>` | implemented | repeatable manual GitHub source or residual-source decision; qualified keys required for same-named candidates |
+| `--path <skill>=<repo/path>` | implemented | repeatable repository-path decision; qualified keys required for same-named candidates |
 | `-y` / `--yes` | implemented | supplies only final confirmation outside an interactive terminal |
 | `--json` | implemented | one version-1 `adopt` envelope for success, usage errors, and runtime failures |
 
@@ -199,11 +201,20 @@ Behavior notes:
 
 - `adopt` is the primary command; `import` is a compatibility alias through
   the same flow. Discovery preserves physical `(scope, origin, installed
-  name)` identity for npx and canonical untracked candidates. Untracked
-  source resolution is tracked as a follow-up gap.
-- Interactive runs provide scope choice, multi-select, a labeled plan, and
-  final confirmation. Noninteractive runs require explicit selection, scope,
-  and `-y`. Cancellation, declining, and no-candidate runs make no changes.
+  name)` identity for npx and canonical untracked candidates.
+- Interactive runs provide scope choice, multi-select, source/path decisions
+  for residual ambiguity, manual GitHub input, a labeled plan, and final
+  confirmation. Noninteractive runs require explicit selection, scope, and
+  `-y`; keyed source/path inputs resolve residual ambiguity. Cancellation,
+  declining, interactive source skips, and no-candidate runs make no changes.
+- Untracked source resolution filters fuzzy skills.sh results to byte-exact
+  display names, fetches every viable GitHub candidate at current `HEAD`,
+  preserves duplicate physical repository paths, and compares whole-folder
+  hashes. Exactly one match with no unresolved alternate adopts automatically.
+  A lone name hit, catalog order, install count, and popularity never select a
+  source. Exact-content adoption records equal baselines without changing
+  canonical bytes. Remote mismatches fail `content-required` until an explicit
+  content decision is supplied.
 - Npx adoption validates canonical content, writes the unpx record first,
   then removes only the selected npx record with an upstream-compatible
   mutex and raw-preserving writer. Unrelated records and unknown fields

@@ -84,6 +84,40 @@ type searchSkill struct {
 	Installs int    `json:"installs"`
 }
 
+type searchAPIError struct {
+	kind   string
+	status int
+	err    error
+}
+
+func (e *searchAPIError) Error() string {
+	switch e.kind {
+	case "http":
+		return fmt.Sprintf("skills.sh search failed: HTTP %d", e.status)
+	case "json":
+		return fmt.Sprintf("skills.sh search returned invalid JSON: %v", e.err)
+	default:
+		return fmt.Sprintf("skills.sh search failed: %v", e.err)
+	}
+}
+
+func (e *searchAPIError) Unwrap() error { return e.err }
+
+func searchErrorCause(err error) string {
+	var apiErr *searchAPIError
+	if errors.As(err, &apiErr) {
+		switch apiErr.kind {
+		case "http":
+			return fmt.Sprintf("HTTP %d", apiErr.status)
+		case "json":
+			return "invalid JSON: " + apiErr.err.Error()
+		default:
+			return apiErr.err.Error()
+		}
+	}
+	return err.Error()
+}
+
 // searchSkillsAPI queries the skills.sh search API (upstream
 // searchSkillsAPI). Network and non-200 responses are errors — unlike
 // upstream (which swallows them into an empty list), SPEC.md requires a
@@ -97,18 +131,18 @@ func searchSkillsAPI(query, owner string) ([]searchSkill, error) {
 
 	resp, err := findHTTPClient.Get(endpoint)
 	if err != nil {
-		return nil, fmt.Errorf("skills.sh search failed: %w", err)
+		return nil, &searchAPIError{kind: "request", err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("skills.sh search failed: HTTP %d", resp.StatusCode)
+		return nil, &searchAPIError{kind: "http", status: resp.StatusCode}
 	}
 
 	var data struct {
 		Skills []searchSkill `json:"skills"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&data); err != nil {
-		return nil, fmt.Errorf("skills.sh search returned invalid JSON: %w", err)
+		return nil, &searchAPIError{kind: "json", err: err}
 	}
 	return data.Skills, nil
 }

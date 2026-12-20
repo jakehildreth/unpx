@@ -515,6 +515,15 @@ func discoverSkillDirs(root string) []string {
 // discoverSkillDirsWithFullDepth optionally retains priority results and runs
 // the recursive fallback, matching upstream's explicit-selection retry.
 func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
+	return discoverSkillDirsWithNamePolicy(root, fullDepth, true)
+}
+
+// discoverSkillDirsForAdoption retains every physical same-named skill path.
+func discoverSkillDirsForAdoption(root string) []string {
+	return discoverSkillDirsWithNamePolicy(root, true, false)
+}
+
+func discoverSkillDirsWithNamePolicy(root string, fullDepth, deduplicateNames bool) []string {
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil
@@ -535,7 +544,7 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 			}
 			seen[found] = true
 			name := skillFrontmatterName(found)
-			if name != "" {
+			if deduplicateNames && name != "" {
 				if seenNames[name] {
 					continue
 				}
