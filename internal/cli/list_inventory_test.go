@@ -327,6 +327,11 @@ func TestListDefinitionCompatibility(t *testing.T) {
 			wantName: "123",
 		},
 		{
+			name:     "quoted scalars with inline comments",
+			files:    map[string]string{"SKILL.md": "---\nname: \"quoted-skill\" # comment\ndescription: 'Valid' # comment\n---\n"},
+			wantName: "quoted-skill",
+		},
+		{
 			name:     "folded description is a string",
 			files:    map[string]string{"SKILL.md": "---\nname: folded-skill\ndescription: >\n  Valid description\n---\n"},
 			wantName: "folded-skill",
@@ -346,6 +351,10 @@ func TestListDefinitionCompatibility(t *testing.T) {
 		{
 			name:  "mapping description rejected",
 			files: map[string]string{"SKILL.md": "---\nname: mapping-skill\ndescription:\n  nested: value\n---\n"},
+		},
+		{
+			name:  "malformed unrelated YAML rejected",
+			files: map[string]string{"SKILL.md": "---\nname: valid-skill\ndescription: Valid\nbroken: [\n---\n"},
 		},
 	}
 	for _, tt := range tests {

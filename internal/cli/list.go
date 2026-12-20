@@ -10,11 +10,12 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 	"unpx/internal/agents"
 	"unpx/internal/lock"
 	"unpx/internal/uplock"
+
+	"gopkg.in/yaml.v3"
 )
 
 // listOptions carries the parsed `list` flags.
@@ -294,50 +295,21 @@ func findListSkillFile(dir string) (string, bool) {
 }
 
 // parseListSkillDefinition applies upstream's frontmatter prefix tolerance and
-// requires string name and description fields. It is intentionally list-owned;
-// add discovery keeps its existing parser and semantics.
+// parses the entire YAML document so errors in unrelated fields invalidate the
+// definition. It is intentionally list-owned; add semantics remain unchanged.
 func parseListSkillDefinition(raw string) (string, bool) {
 	body, ok := listFrontmatterBody(raw)
 	if !ok {
 		return "", false
 	}
-	fields := make(map[string]string)
-	lines := strings.Split(body, "\n")
-	for i := 0; i < len(lines); i++ {
-		line := strings.TrimSuffix(lines[i], "\r")
-		if line == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "#") {
-			continue
-		}
-		key, value, found := strings.Cut(line, ":")
-		if !found || (key != "name" && key != "description") {
-			continue
-		}
-		value = strings.TrimSpace(value)
-		if value == ">" || value == "|" || value == ">-" || value == ">+" || value == "|-" || value == "|+" {
-			block := false
-			for i+1 < len(lines) {
-				next := lines[i+1]
-				if next == "" || strings.HasPrefix(next, " ") || strings.HasPrefix(next, "\t") {
-					if strings.TrimSpace(next) != "" {
-						block = true
-					}
-					i++
-					continue
-				}
-				break
-			}
-			if block {
-				fields[key] = "block"
-			}
-			continue
-		}
-		if parsed, ok := parseListYAMLString(value); ok {
-			fields[key] = parsed
-		}
+	var fields map[string]any
+	if err := yaml.Unmarshal([]byte(body), &fields); err != nil {
+		return "", false
 	}
-	name, nameOK := fields["name"]
-	description, descriptionOK := fields["description"]
-	if !nameOK || !descriptionOK || name == "" || description == "" {
+	name, nameOK := fields["name"].(string)
+	description, descriptionOK := fields["description"].(string)
+	name = strings.TrimSpace(name)
+	if !nameOK || !descriptionOK || name == "" || strings.TrimSpace(description) == "" {
 		return "", false
 	}
 	return name, true
@@ -384,43 +356,6 @@ delimiter:
 		}
 	}
 	return "", false
-}
-
-// parseListYAMLString accepts scalar YAML strings and rejects values that the
-// upstream YAML parser would produce as booleans, numbers, nulls, or collections.
-func parseListYAMLString(value string) (string, bool) {
-	if value == "" {
-		return "", false
-	}
-	if value[0] == '"' {
-		parsed, err := strconv.Unquote(value)
-		return parsed, err == nil
-	}
-	if value[0] == '\'' {
-		if len(value) < 2 || value[len(value)-1] != '\'' {
-			return "", false
-		}
-		return strings.ReplaceAll(value[1:len(value)-1], "''", "'"), true
-	}
-	if comment := strings.Index(value, " #"); comment >= 0 {
-		value = strings.TrimSpace(value[:comment])
-	}
-	lower := strings.ToLower(value)
-	if value == "" || lower == "true" || lower == "false" || lower == "null" || value == "~" ||
-		lower == ".inf" || lower == "+.inf" || lower == "-.inf" || lower == ".nan" {
-		return "", false
-	}
-	if _, err := strconv.ParseFloat(value, 64); err == nil {
-		return "", false
-	}
-	if _, err := strconv.ParseInt(value, 0, 64); err == nil {
-		return "", false
-	}
-	if strings.Contains(value, ": ") || strings.HasSuffix(value, ":") || strings.ContainsRune("[{}],&*!%@`", rune(value[0])) ||
-		strings.HasPrefix(value, "- ") || strings.HasPrefix(value, "? ") || strings.HasPrefix(value, ": ") {
-		return "", false
-	}
-	return value, true
 }
 
 // findListLock correlates by exact name, normalized lock key, or the original
