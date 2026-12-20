@@ -15,7 +15,11 @@ func writeDiscoverySkill(t *testing.T, root, dir, name string) {
 	if err := os.MkdirAll(skillDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	content := "---\nname: " + name + "\ndescription: discovery test\n---\n"
+	content := "---\n"
+	if name != "" {
+		content += "name: " + name + "\n"
+	}
+	content += "description: discovery test\n---\n"
 	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(content), 0o644); err != nil {
 		t.Fatal(err)
 	}
@@ -61,6 +65,33 @@ func TestDiscoverSkillDirs(t *testing.T) {
 				".agents/skills/agent-skill",
 				".claude/skills/claude-skill",
 			},
+		},
+		{
+			name: "duplicate names use first priority copy",
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, "root-skill", "shared")
+				writeDiscoverySkill(t, root, "skills/standard-skill", "shared")
+				writeDiscoverySkill(t, root, "skills/unique-skill", "unique")
+				writeDiscoverySkill(t, root, ".agents/skills/agent-skill", "shared")
+			},
+			want: []string{"root-skill", "skills/unique-skill"},
+		},
+		{
+			name: "fallback duplicate names are deterministic",
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, "z-last/shared", "shared")
+				writeDiscoverySkill(t, root, "a-first/shared", "shared")
+				writeDiscoverySkill(t, root, "middle/unique", "unique")
+			},
+			want: []string{"a-first/shared", "middle/unique"},
+		},
+		{
+			name: "fallback keeps nameless skills with shared basenames",
+			setup: func(t *testing.T, root string) {
+				writeDiscoverySkill(t, root, "a/shared", "")
+				writeDiscoverySkill(t, root, "b/shared", "")
+			},
+			want: []string{"a/shared", "b/shared"},
 		},
 		{
 			name: "root skill short circuits priority search",

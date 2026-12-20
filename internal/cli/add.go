@@ -484,7 +484,7 @@ var fallbackSkipDirs = map[string]bool{
 }
 
 // discoverSkillDirs searches upstream's priority directories before falling
-// back to a recursive walk. Paths, not frontmatter names, are deduplicated.
+// back to a recursive walk. Paths and frontmatter names are deduplicated.
 func discoverSkillDirs(root string) []string {
 	return discoverSkillDirsWithFullDepth(root, false)
 }
@@ -504,12 +504,21 @@ func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
 
 	var dirs []string
 	seen := make(map[string]bool)
+	seenNames := make(map[string]bool)
 	appendDirs := func(foundDirs []string) {
 		for _, found := range foundDirs {
-			if !seen[found] {
-				seen[found] = true
-				dirs = append(dirs, found)
+			if seen[found] {
+				continue
 			}
+			seen[found] = true
+			name := skillFrontmatterName(found)
+			if name != "" {
+				if seenNames[name] {
+					continue
+				}
+				seenNames[name] = true
+			}
+			dirs = append(dirs, found)
 		}
 	}
 
@@ -715,14 +724,20 @@ func hasSkillMDWithinRoot(dir, realRoot string) bool {
 	return err == nil && !info.IsDir()
 }
 
+// skillFrontmatterName returns the parsed frontmatter name, if present.
+func skillFrontmatterName(dir string) string {
+	data, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
+	if err != nil {
+		return ""
+	}
+	name, _ := parseFrontmatterName(string(data))
+	return name
+}
+
 // skillDisplayName returns the picker/lock name for a skill dir: the
 // frontmatter name, else the directory base name.
 func skillDisplayName(dir string) string {
-	data, err := os.ReadFile(filepath.Join(dir, "SKILL.md"))
-	if err != nil {
-		return filepath.Base(dir)
-	}
-	if name, _ := parseFrontmatterName(string(data)); name != "" {
+	if name := skillFrontmatterName(dir); name != "" {
 		return name
 	}
 	return filepath.Base(dir)
@@ -891,7 +906,7 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 		Mode:         lock.Mode(usedMode),
 	}
 	if opts.rename != "" {
-		entry.SkillName = originalSkillName(root)
+		entry.SkillName = skillFrontmatterName(root)
 	}
 	lk.Skills[name] = entry
 	if err := lock.Write(lp, lk); err != nil {
@@ -900,17 +915,6 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 
 	_, _ = fmt.Fprintf(out, "installed %s (%s) for %s\n", name, usedMode, strings.Join(installedAgents, ", "))
 	return nil
-}
-
-// originalSkillName returns the SKILL.md frontmatter name (the pre-rename
-// name) for the lock's skillName field.
-func originalSkillName(root string) string {
-	data, err := os.ReadFile(filepath.Join(root, "SKILL.md"))
-	if err != nil {
-		return ""
-	}
-	name, _ := parseFrontmatterName(string(data))
-	return name
 }
 
 // sourceLockValue mirrors upstream's lock `source` field: owner/repo for
