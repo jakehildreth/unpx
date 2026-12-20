@@ -261,12 +261,12 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 	if selectErr != nil {
 		return finishAdoptSelectionError(opts.json, selectErr, out, errOut)
 	}
+	if cancelled || len(selected) == 0 {
+		return finishAdoptEmpty(opts.json, out)
+	}
 	sourceAssignments, pathAssignments, inputErr := validateAdoptAssignments(opts, selected)
 	if inputErr != nil {
 		return finishAdoptUsage(opts.json, inputErr, out, errOut)
-	}
-	if cancelled || len(selected) == 0 {
-		return finishAdoptEmpty(opts.json, out)
 	}
 
 	prepared := make(map[string]adoptPrepared)
@@ -776,7 +776,7 @@ func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, p
 		entry := lock.Entry{
 			Source: resolution.Source, SourceURL: resolution.SourceURL, SourceType: string(source.TypeGitHub),
 			SkillPath: resolution.Path, ComputedHash: resolution.Hash, RemoteHash: resolution.Hash,
-			Agents: agents, AgentHashes: agentHashes,
+			Agents: agents, AgentHashes: agentHashes, Mode: lock.ModeSymlink,
 		}
 		if len(agentHashes) > 0 {
 			entry.Mode = lock.ModeCopy

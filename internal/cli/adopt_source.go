@@ -102,11 +102,12 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 
 	manualSource, manual := sourceAssignments[candidate.Selector()]
 	pathFilter := pathAssignments[candidate.Selector()]
+	displayName := skillDisplayName(candidate.CanonicalPath)
 	var sources []*adoptRemoteSource
 	if manual {
 		sources = append(sources, fetchAdoptRemoteSource(candidate, manualSource, fetchOpts))
 	} else {
-		results, err := searchSkillsAPI(candidate.Name, "")
+		results, err := searchSkillsAPI(displayName, "")
 		if err != nil {
 			return adoptResolution{}, &adoptError{
 				Code:    "source-search-failed",
@@ -116,7 +117,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 		}
 		bySource := make(map[string]*adoptRemoteSource)
 		for _, result := range results {
-			if result.Name != candidate.Name {
+			if result.Name != displayName {
 				continue
 			}
 			if existing := bySource[result.Source]; existing != nil {
@@ -129,7 +130,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 		}
 		if len(bySource) == 0 {
 			if interactive {
-				return resolveAdoptInteractiveManualChoice(candidate, localHash, fetchOpts, picker)
+				return resolveAdoptInteractiveManualChoice(candidate, localHash, pathFilter, fetchOpts, picker)
 			}
 			return adoptResolution{}, &adoptError{
 				Code:    "source-not-found",
@@ -147,6 +148,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 	var failures []*adoptError
 	for _, remote := range sources {
 		if remote.Err != nil {
+			adoptPreserveErrorPath(remote.Err, pathFilter)
 			failures = append(failures, remote.Err)
 			continue
 		}
@@ -190,6 +192,14 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 	if len(paths) == 0 && len(failures) > 0 {
 		return adoptResolution{}, failures[0]
 	}
+	if pathFilter != "" && len(failures) == 0 {
+		if len(paths) == 1 {
+			return adoptResolution{}, adoptContentRequired(candidate, paths[0])
+		}
+		if len(paths) > 1 && len(sources) == 1 {
+			return adoptResolution{}, adoptSourceAmbiguous(candidate, sources[0].Source, pathFilter)
+		}
+	}
 	if len(sources) > 1 || len(failures) > 0 {
 		return adoptResolution{}, adoptSourceRequired(candidate)
 	}
@@ -214,6 +224,7 @@ func resolveAdoptInteractiveSources(candidate *adoptCandidate, sources []*adoptR
 	var failures []*adoptError
 	for _, remote := range sources {
 		if remote.Err != nil {
+			adoptPreserveErrorPath(remote.Err, pathFilter)
 			failures = append(failures, remote.Err)
 			continue
 		}
@@ -247,7 +258,7 @@ func resolveAdoptInteractiveSources(candidate *adoptCandidate, sources []*adoptR
 	}
 	switch choice {
 	case "manual":
-		return resolveAdoptInteractiveManual(candidate, localHash, fetchOpts, picker)
+		return resolveAdoptInteractiveManual(candidate, localHash, pathFilter, fetchOpts, picker)
 	case "skip":
 		return adoptResolution{Skip: true}, nil
 	}
@@ -259,7 +270,7 @@ func resolveAdoptInteractiveSources(candidate *adoptCandidate, sources []*adoptR
 	return adoptResolution{}, adoptSourceRequired(candidate)
 }
 
-func resolveAdoptInteractiveManualChoice(candidate *adoptCandidate, localHash string, fetchOpts fetch.Options, picker adoptPicker) (adoptResolution, *adoptError) {
+func resolveAdoptInteractiveManualChoice(candidate *adoptCandidate, localHash, pathFilter string, fetchOpts fetch.Options, picker adoptPicker) (adoptResolution, *adoptError) {
 	choice, err := picker.Select("select source for "+candidate.Selector(), []prompt.Option{
 		{Value: "manual", Label: "enter a GitHub source"},
 		{Value: "skip", Label: "skip this skill"},
@@ -273,10 +284,10 @@ func resolveAdoptInteractiveManualChoice(candidate *adoptCandidate, localHash st
 	if choice == "skip" {
 		return adoptResolution{Skip: true}, nil
 	}
-	return resolveAdoptInteractiveManual(candidate, localHash, fetchOpts, picker)
+	return resolveAdoptInteractiveManual(candidate, localHash, pathFilter, fetchOpts, picker)
 }
 
-func resolveAdoptInteractiveManual(candidate *adoptCandidate, localHash string, fetchOpts fetch.Options, picker adoptPicker) (adoptResolution, *adoptError) {
+func resolveAdoptInteractiveManual(candidate *adoptCandidate, localHash, pathFilter string, fetchOpts fetch.Options, picker adoptPicker) (adoptResolution, *adoptError) {
 	rawSource, err := picker.Input("GitHub source for " + candidate.Selector())
 	if errors.Is(err, prompt.ErrCancelled) {
 		return adoptResolution{Skip: true}, nil
@@ -300,6 +311,9 @@ func resolveAdoptInteractiveManual(candidate *adoptCandidate, localHash string, 
 		return adoptResolution{}, &adoptError{Code: "interaction-failed", Message: err.Error(), Details: map[string]any{}}
 	}
 	path = strings.TrimSpace(path)
+	if path == "" {
+		path = pathFilter
+	}
 	if path != "" {
 		clean := filepath.Clean(filepath.FromSlash(path))
 		if filepath.IsAbs(filepath.FromSlash(path)) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
@@ -313,6 +327,7 @@ func resolveAdoptInteractiveManual(candidate *adoptCandidate, localHash string, 
 
 func resolveAdoptInteractivePaths(candidate *adoptCandidate, remote *adoptRemoteSource, localHash, pathFilter string, picker adoptPicker) (adoptResolution, *adoptError) {
 	if remote.Err != nil {
+		adoptPreserveErrorPath(remote.Err, pathFilter)
 		return adoptResolution{}, remote.Err
 	}
 	paths := adoptPathsForSource(remote, pathFilter)
@@ -358,6 +373,15 @@ func resolveAdoptInteractivePaths(candidate *adoptCandidate, remote *adoptRemote
 		}
 	}
 	return adoptResolution{}, adoptPathRequired(candidate, remote.Source)
+}
+
+func adoptPreserveErrorPath(err *adoptError, path string) {
+	if path == "" || err == nil || err.Details == nil {
+		return
+	}
+	if existing, ok := err.Details["path"].(string); !ok || existing == "" {
+		err.Details["path"] = path
+	}
 }
 
 func adoptPathMatchesFilter(candidatePath, pathFilter string) bool {
@@ -439,8 +463,9 @@ func fetchAdoptRemoteSource(candidate *adoptCandidate, rawSource string, fetchOp
 		remote.Err = adoptRemoteDiscoveryError(candidate, remote.Source, err)
 		return remote
 	}
+	displayName := skillDisplayName(candidate.CanonicalPath)
 	for _, dir := range discoverSkillDirsForAdoption(root) {
-		if skillDisplayName(dir) != candidate.Name {
+		if skillDisplayName(dir) != displayName {
 			continue
 		}
 		rel, err := filepath.Rel(root, dir)

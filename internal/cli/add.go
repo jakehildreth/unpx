@@ -515,15 +515,15 @@ func discoverSkillDirs(root string) []string {
 // discoverSkillDirsWithFullDepth optionally retains priority results and runs
 // the recursive fallback, matching upstream's explicit-selection retry.
 func discoverSkillDirsWithFullDepth(root string, fullDepth bool) []string {
-	return discoverSkillDirsWithNamePolicy(root, fullDepth, true)
+	return discoverSkillDirsWithNamePolicy(root, fullDepth, true, false)
 }
 
 // discoverSkillDirsForAdoption retains every physical same-named skill path.
 func discoverSkillDirsForAdoption(root string) []string {
-	return discoverSkillDirsWithNamePolicy(root, true, false)
+	return discoverSkillDirsWithNamePolicy(root, true, false, true)
 }
 
-func discoverSkillDirsWithNamePolicy(root string, fullDepth, deduplicateNames bool) []string {
+func discoverSkillDirsWithNamePolicy(root string, fullDepth, deduplicateNames, unrestricted bool) []string {
 	realRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return nil
@@ -584,7 +584,11 @@ func discoverSkillDirsWithNamePolicy(root string, fullDepth, deduplicateNames bo
 		appendDirs(collectSkillDirs(dir, maxDepth, 1, realRoot))
 	}
 	if len(dirs) == 0 || fullDepth {
-		appendDirs(findFallbackSkillDirs(root, 0, realRoot))
+		if unrestricted {
+			appendDirs(findFallbackSkillDirsWithLimit(root, 0, realRoot, -1))
+		} else {
+			appendDirs(findFallbackSkillDirs(root, 0, realRoot))
+		}
 	}
 	return dirs
 }
@@ -702,7 +706,11 @@ func collectSkillDirs(dir string, maxDepth, depth int, realRoot string) []string
 
 // findFallbackSkillDirs reproduces upstream's depth-five recursive fallback.
 func findFallbackSkillDirs(dir string, depth int, realRoot string) []string {
-	if depth > 5 {
+	return findFallbackSkillDirsWithLimit(dir, depth, realRoot, 5)
+}
+
+func findFallbackSkillDirsWithLimit(dir string, depth int, realRoot string, maxDepth int) []string {
+	if maxDepth >= 0 && depth > maxDepth {
 		return nil
 	}
 	entries, err := os.ReadDir(dir)
@@ -718,7 +726,7 @@ func findFallbackSkillDirs(dir string, depth int, realRoot string) []string {
 		if !entry.IsDir() || fallbackSkipDirs[entry.Name()] {
 			continue
 		}
-		dirs = append(dirs, findFallbackSkillDirs(filepath.Join(dir, entry.Name()), depth+1, realRoot)...)
+		dirs = append(dirs, findFallbackSkillDirsWithLimit(filepath.Join(dir, entry.Name()), depth+1, realRoot, maxDepth)...)
 	}
 	return dirs
 }

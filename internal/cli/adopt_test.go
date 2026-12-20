@@ -2126,6 +2126,321 @@ func TestAdoptProjectDownloadRecordsRemoteBaseline(t *testing.T) {
 	}
 }
 
+func TestAdoptUntrackedUsesLocalDisplayName(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		name := "skills.sh"
+		if manual {
+			name = "manual source"
+		}
+		t.Run(name, func(t *testing.T) {
+			isolateGlobal(t)
+			project := t.TempDir()
+			chdir(t, project)
+			const skillMD = "---\nname: remote-name\ndescription: Renamed skill\n---\n"
+			writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "local-name", skillMD)
+			payload := tarGzForAdd(t, "repo-main", map[string]string{"skills/remote-name/SKILL.md": skillMD})
+			var queries []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/api/search":
+					queries = append(queries, r.URL.Query().Get("q"))
+					_, _ = w.Write([]byte(`{"skills":[{"id":"remote","name":"remote-name","source":"owner/repo"},{"id":"installed","name":"local-name","source":"other/repo"}]}`))
+				case "/owner/repo/tar.gz/HEAD":
+					_, _ = w.Write(payload)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer server.Close()
+			defer stubFindAPI(t, server.URL)()
+			defer stubFetchClient(server)()
+
+			args := []string{"adopt", "local-name", "-p", "-y", "--json"}
+			if manual {
+				args = append(args, "--source", "local-name=owner/repo")
+			}
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+			}
+			envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+			if len(envelope.Results) != 1 || envelope.Results[0].Status != "adopted" ||
+				envelope.Results[0].Path == nil || *envelope.Results[0].Path != "skills/remote-name" {
+				t.Errorf("renamed result = %+v", envelope)
+			}
+			if !manual && (len(queries) != 1 || queries[0] != "remote-name") {
+				t.Errorf("search queries = %v, want remote-name", queries)
+			}
+			adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if adopted.Skills["local-name"].SkillPath != "skills/remote-name" {
+				t.Errorf("renamed lock entry = %+v", adopted.Skills["local-name"])
+			}
+		})
+	}
+}
+
+func TestAdoptInteractiveManualBlankPathPreservesKeyedPath(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	const skillMD = "---\nname: pdf\ndescription: PDF tools\n---\n"
+	writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", skillMD)
+	payload := tarGzForAdd(t, "repo-main", map[string]string{
+		"skills/pdf/SKILL.md": skillMD,
+		"other/pdf/SKILL.md":  skillMD,
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			_, _ = w.Write([]byte(`{"skills":[]}`))
+		case "/owner/repo/tar.gz/HEAD":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer stubFindAPI(t, server.URL)()
+	defer stubFetchClient(server)()
+	picker := &fakeAdoptPicker{
+		scope: "project", selections: []string{"project:untracked:pdf"}, selectAnswers: []string{"manual"},
+		inputAnswers: []string{"owner/repo", ""}, confirmed: true,
+	}
+	useFakeAdoptInteraction(t, picker)
+
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "--path", "pdf=other/pdf"}
+	if code := Main(args, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "other/pdf") || !strings.Contains(out.String(), "untracked -> unpx") {
+		t.Errorf("blank manual path output = %q", out.String())
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.Skills["pdf"].SkillPath != "other/pdf" {
+		t.Errorf("blank manual path entry = %+v", adopted.Skills["pdf"])
+	}
+	if len(picker.inputCalls) != 2 {
+		t.Errorf("manual input calls = %v", picker.inputCalls)
+	}
+}
+
+func TestAdoptUntrackedCanonicalOnlySerializesSymlinkMode(t *testing.T) {
+	project, _ := setupAdoptDuplicatePathProject(t)
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--source", "pdf=owner/repo", "--path", "pdf=other/pdf"}
+	if code := Main(args, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	raw, err := os.ReadFile(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), `"mode":"symlink"`) {
+		t.Errorf("canonical-only lock omitted symlink mode: %s", raw)
+	}
+}
+
+func TestAdoptInteractiveCancellationPrecedesKeyedValidation(t *testing.T) {
+	for _, args := range [][]string{{"--source", "pdf=owner/repo"}, {"--path", "pdf=skills/pdf"}} {
+		t.Run(args[0], func(t *testing.T) {
+			isolateGlobal(t)
+			project := t.TempDir()
+			chdir(t, project)
+			writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+			picker := &fakeAdoptPicker{scope: "project"}
+			useFakeAdoptInteraction(t, picker)
+			var out, errOut bytes.Buffer
+			if code := Main(append([]string{"adopt"}, args...), &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+			}
+			if out.String() != "no adoption candidates found\n" || errOut.Len() != 0 {
+				t.Errorf("cancellation output: stdout = %q, stderr = %q", out.String(), errOut.String())
+			}
+			if _, err := os.Stat(filepath.Join(project, "unpx-lock.json")); !os.IsNotExist(err) {
+				t.Errorf("cancellation wrote a lock: %v", err)
+			}
+		})
+	}
+}
+
+func TestAdoptUntrackedPathNarrowsSourcesToContentDecision(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: Local\n---\n")
+	ownerPayload := tarGzForAdd(t, "repo-main", map[string]string{"skills/pdf/SKILL.md": "---\nname: pdf\ndescription: Remote\n---\n"})
+	otherPayload := tarGzForAdd(t, "repo-main", map[string]string{"other/pdf/SKILL.md": "---\nname: pdf\ndescription: Other\n---\n"})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			_, _ = w.Write([]byte(`{"skills":[{"id":"one","name":"pdf","source":"owner/repo"},{"id":"two","name":"pdf","source":"other/repo"}]}`))
+		case "/owner/repo/tar.gz/HEAD":
+			_, _ = w.Write(ownerPayload)
+		case "/other/repo/tar.gz/HEAD":
+			_, _ = w.Write(otherPayload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer stubFindAPI(t, server.URL)()
+	defer stubFetchClient(server)()
+
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--path", "pdf=skills/pdf"}
+	if code := Main(args, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Results) != 1 || envelope.Results[0].Error == nil || envelope.Results[0].Error.Code != "content-required" {
+		t.Errorf("path-narrowed result = %+v", envelope)
+	}
+}
+
+func TestAdoptUntrackedSuppliedPathWithResidualCandidatesIsSourceAmbiguous(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	const skillMD = "---\nname: pdf\ndescription: PDF tools\n---\n"
+	writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", skillMD)
+	payload := tarGzForAdd(t, "repo-main", map[string]string{
+		"skills/a/pdf/SKILL.md": skillMD,
+		"skills/b/pdf/SKILL.md": skillMD,
+	})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			_, _ = w.Write([]byte(`{"skills":[{"id":"one","name":"pdf","source":"owner/repo"}]}`))
+		case "/owner/repo/tar.gz/HEAD":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer stubFindAPI(t, server.URL)()
+	defer stubFetchClient(server)()
+
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--path", "pdf=skills"}
+	if code := Main(args, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	result := envelope.Results[0]
+	if result.Error == nil || result.Error.Code != "source-ambiguous" ||
+		result.Error.Details["source"] != "owner/repo" || result.Error.Details["path"] != "skills" {
+		t.Errorf("residual path result = %+v", result)
+	}
+}
+
+func TestAdoptUntrackedDeepDuplicatePaths(t *testing.T) {
+	const deepPath = "a/b/c/d/e/f/pdf"
+	setup := func(t *testing.T) {
+		isolateGlobal(t)
+		project := t.TempDir()
+		chdir(t, project)
+		const skillMD = "---\nname: pdf\ndescription: PDF tools\n---\n"
+		writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", skillMD)
+		payload := tarGzForAdd(t, "repo-main", map[string]string{
+			"skills/pdf/SKILL.md":  skillMD,
+			deepPath + "/SKILL.md": skillMD,
+		})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/search":
+				_, _ = w.Write([]byte(`{"skills":[{"id":"one","name":"pdf","source":"owner/repo"}]}`))
+			case "/owner/repo/tar.gz/HEAD":
+				_, _ = w.Write(payload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		t.Cleanup(stubFindAPI(t, server.URL))
+		t.Cleanup(stubFetchClient(server))
+	}
+
+	t.Run("deep duplicate prevents shallow auto selection", func(t *testing.T) {
+		setup(t)
+		var out, errOut bytes.Buffer
+		if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitError {
+			t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+		}
+		envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+		if len(envelope.Results) != 1 || envelope.Results[0].Error == nil || envelope.Results[0].Error.Code != "path-required" {
+			t.Errorf("deep duplicate result = %+v", envelope)
+		}
+	})
+
+	t.Run("explicit deep path", func(t *testing.T) {
+		setup(t)
+		var out, errOut bytes.Buffer
+		args := []string{"adopt", "pdf", "-p", "-y", "--json", "--path", "pdf=" + deepPath}
+		if code := Main(args, &out, &errOut); code != ExitOK {
+			t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+		}
+		envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+		if len(envelope.Results) != 1 || envelope.Results[0].Status != "adopted" ||
+			envelope.Results[0].Path == nil || *envelope.Results[0].Path != deepPath {
+			t.Errorf("deep path result = %+v", envelope)
+		}
+	})
+}
+
+func TestAdoptInteractiveDiscoveryFailurePreservesKeyedPath(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+	payload := tarGzForAdd(t, "repo-main", map[string]string{"skills/other/SKILL.md": "---\nname: other\ndescription: Other\n---\n"})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			_, _ = w.Write([]byte(`{"skills":[{"id":"one","name":"pdf","source":"owner/repo"}]}`))
+		case "/owner/repo/tar.gz/HEAD":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer stubFindAPI(t, server.URL)()
+	defer stubFetchClient(server)()
+	picker := &fakeAdoptPicker{scope: "project", selections: []string{"project:untracked:pdf"}, confirmed: true}
+	useFakeAdoptInteraction(t, picker)
+
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "--path", "pdf=skills/pdf"}
+	if code := Main(args, &out, &errOut); code != ExitError {
+		t.Fatalf("interactive exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String()+errOut.String(), `failed to discover skill "pdf" in source "owner/repo"`) {
+		t.Errorf("interactive discovery channels: stdout = %q, stderr = %q", out.String(), errOut.String())
+	}
+
+	out.Reset()
+	errOut.Reset()
+	args = []string{"adopt", "pdf", "-p", "-y", "--json", "--path", "pdf=skills/pdf"}
+	if code := Main(args, &out, &errOut); code != ExitError {
+		t.Fatalf("JSON exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	result := envelope.Results[0]
+	if result.Error == nil || result.Error.Code != "source-discovery-failed" ||
+		result.Error.Details["source"] != "owner/repo" || result.Error.Details["path"] != "skills/pdf" ||
+		result.Source == nil || *result.Source != "owner/repo" || result.Path == nil || *result.Path != "skills/pdf" {
+		t.Errorf("discovery failure JSON = %+v", result)
+	}
+}
+
 func TestAdoptNpxTransfersOwnership(t *testing.T) {
 	isolateGlobal(t)
 	project := t.TempDir()
