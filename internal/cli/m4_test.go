@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"unpx/internal/lock"
 )
 
 // TestParseUpdateArgs covers update/check flag parsing (upstream
@@ -54,7 +55,15 @@ func TestParseUpdateArgs(t *testing.T) {
 				t.Errorf("skills = %v", o.skills)
 			}
 		}},
+		{name: "content assignments", argv: []string{"--content", "pdf=preserve", "--content=web=replace"}, check: func(t *testing.T, o *updateOptions) {
+			if o.content["pdf"] != "preserve" || o.content["web"] != "replace" {
+				t.Errorf("content = %v", o.content)
+			}
+		}},
 		{name: "bad flag", argv: []string{"--nope"}, wantErr: "unknown flag"},
+		{name: "missing content value", argv: []string{"--content"}, wantErr: "requires a value"},
+		{name: "invalid content assignment", argv: []string{"--content", "pdf=overwrite"}, wantErr: "invalid --content assignment"},
+		{name: "duplicate content assignment", argv: []string{"--content", "pdf=preserve", "--content", "pdf=replace"}, wantErr: "duplicate --content assignment"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -138,6 +147,37 @@ func setupUpdateProject(t *testing.T, mode string, agents []string) (proj string
 	return proj
 }
 
+func setupUpdateGlobalSkill(t *testing.T, canonical string) string {
+	t.Helper()
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := filepath.Join(home, ".agents", "skills", "pdf")
+	if err := os.MkdirAll(store, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	canonicalPath := filepath.Join(store, "SKILL.md")
+	if err := os.WriteFile(canonicalPath, []byte(canonical), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	baseline := hashUpdateContent(t, testSkillMD)
+	path, err := lock.GlobalLockPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lk := &lock.File{Version: lock.CurrentVersion, Skills: map[string]lock.Entry{
+		"pdf": {
+			Source: "owner/repo", SourceURL: "https://github.com/owner/repo", SourceType: "github",
+			ComputedHash: baseline, RemoteHash: baseline,
+		},
+	}}
+	if err := lock.Write(path, lk); err != nil {
+		t.Fatal(err)
+	}
+	return canonicalPath
+}
+
 // fakeRepoServer serves a tarball of the given SKILL.md content at any path.
 func fakeRepoServer(t *testing.T, skillMD string) *httptest.Server {
 	t.Helper()
@@ -147,6 +187,35 @@ func fakeRepoServer(t *testing.T, skillMD string) *httptest.Server {
 	}))
 	t.Cleanup(srv.Close)
 	return srv
+}
+
+func hashUpdateContent(t *testing.T, skillMD string) string {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(skillMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := computeHash(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hash
+}
+
+func setUpdateBaselines(t *testing.T, proj, computedHash, remoteHash string) {
+	t.Helper()
+	path := filepath.Join(proj, "unpx-lock.json")
+	lk, err := lockReadForTest(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := lk.Skills["pdf"]
+	entry.ComputedHash = computedHash
+	entry.RemoteHash = remoteHash
+	lk.Skills["pdf"] = entry
+	if err := lock.Write(path, lk); err != nil {
+		t.Fatal(err)
+	}
 }
 
 // TestUpdateUpToDate verifies update leaves an unchanged skill alone and
@@ -201,6 +270,424 @@ func TestUpdateChangedSkill(t *testing.T) {
 	}
 	if lk.Skills["pdf"].ComputedHash != newHash {
 		t.Errorf("lock hash not refreshed: %q want %q", lk.Skills["pdf"].ComputedHash, newHash)
+	}
+}
+
+func TestUpdateYesDoesNotResolveContent(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	tests := []struct {
+		name              string
+		canonical         string
+		remote            string
+		preservedBaseline bool
+		unresolved        bool
+	}{
+		{name: "local drift", canonical: drifted, remote: testSkillMD},
+		{name: "preserved local remote update", canonical: drifted, remote: changed, preservedBaseline: true},
+		{name: "unresolved baseline", canonical: drifted, remote: changed, unresolved: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			canonicalPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+			if err := os.WriteFile(canonicalPath, []byte(tt.canonical), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tt.unresolved {
+				setUpdateBaselines(t, proj, "", "")
+			} else if tt.preservedBaseline {
+				setUpdateBaselines(t, proj, hashUpdateContent(t, tt.canonical), hashUpdateContent(t, testSkillMD))
+			}
+			srv := fakeRepoServer(t, tt.remote)
+			defer stubFetchClient(srv)()
+
+			var out, errOut bytes.Buffer
+			code := Main([]string{"update", "-y", "-p"}, &out, &errOut)
+			if code == ExitOK {
+				t.Fatalf("update silently resolved content: stdout = %q, stderr = %q", out.String(), errOut.String())
+			}
+			data, err := os.ReadFile(canonicalPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != tt.canonical {
+				t.Errorf("canonical content changed without a decision: %q", data)
+			}
+		})
+	}
+}
+
+func TestUpdateInteractiveContentResolution(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+	canonicalPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+	if err := os.WriteFile(canonicalPath, []byte(drifted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := fakeRepoServer(t, testSkillMD)
+	defer stubFetchClient(srv)()
+	useFakeAdoptInteraction(t, &fakeAdoptPicker{scope: "preserve"})
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	data, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != drifted {
+		t.Errorf("interactive preserve changed canonical content: %q", data)
+	}
+}
+
+func TestUpdateBothScopesContentKeys(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	t.Run("bare duplicate key is ambiguous", func(t *testing.T) {
+		isolateGlobal(t)
+		proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+		projectPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+		if err := os.WriteFile(projectPath, []byte(drifted), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		globalPath := setupUpdateGlobalSkill(t, drifted)
+		srv := fakeRepoServer(t, testSkillMD)
+		defer stubFetchClient(srv)()
+
+		var out, errOut bytes.Buffer
+		code := Main([]string{"update", "-y", "-g", "-p", "pdf", "--content", "pdf=preserve"}, &out, &errOut)
+		if code != ExitUsage || !strings.Contains(errOut.String(), "ambiguous") {
+			t.Fatalf("exit = %d, stderr = %q, want ambiguous usage error", code, errOut.String())
+		}
+		for _, path := range []string{projectPath, globalPath} {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != drifted {
+				t.Errorf("%s changed with an ambiguous key: %q", path, data)
+			}
+		}
+	})
+
+	t.Run("qualified keys select both scopes", func(t *testing.T) {
+		isolateGlobal(t)
+		proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+		projectPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+		if err := os.WriteFile(projectPath, []byte(drifted), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		globalPath := setupUpdateGlobalSkill(t, drifted)
+		srv := fakeRepoServer(t, testSkillMD)
+		defer stubFetchClient(srv)()
+
+		var out, errOut bytes.Buffer
+		code := Main([]string{"update", "-y", "-g", "-p", "pdf", "--content", "project:pdf=preserve", "--content", "global:pdf=replace"}, &out, &errOut)
+		if code != ExitOK {
+			t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+		}
+		projectData, err := os.ReadFile(projectPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		globalData, err := os.ReadFile(globalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(projectData) != drifted || string(globalData) != testSkillMD {
+			t.Errorf("scope resolutions: project = %q, global = %q", projectData, globalData)
+		}
+	})
+
+	t.Run("inapplicable key blocks earlier scope mutation", func(t *testing.T) {
+		isolateGlobal(t)
+		setupUpdateProject(t, "symlink", []string{"claude-code"})
+		globalPath := setupUpdateGlobalSkill(t, drifted)
+		srv := fakeRepoServer(t, testSkillMD)
+		defer stubFetchClient(srv)()
+
+		var out, errOut bytes.Buffer
+		code := Main([]string{"update", "-y", "-g", "-p", "pdf", "--content", "global:pdf=replace", "--content", "project:pdf=preserve"}, &out, &errOut)
+		if code != ExitUsage || !strings.Contains(errOut.String(), "not applicable") {
+			t.Fatalf("exit = %d, stderr = %q, want inapplicable usage error", code, errOut.String())
+		}
+		data, err := os.ReadFile(globalPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if string(data) != drifted {
+			t.Errorf("global content changed before validation completed: %q", data)
+		}
+	})
+}
+
+func TestUpdateResolvesCanonicalContent(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	tests := []struct {
+		name              string
+		canonical         string
+		remote            string
+		preservedBaseline bool
+		unresolved        bool
+		resolution        string
+		wantCanonical     string
+	}{
+		{name: "preserve local drift", canonical: drifted, remote: testSkillMD, resolution: "preserve", wantCanonical: drifted},
+		{name: "replace local drift", canonical: drifted, remote: testSkillMD, resolution: "replace", wantCanonical: testSkillMD},
+		{name: "preserve preserved local remote update", canonical: drifted, remote: changed, preservedBaseline: true, resolution: "preserve", wantCanonical: drifted},
+		{name: "replace preserved local remote update", canonical: drifted, remote: changed, preservedBaseline: true, resolution: "replace", wantCanonical: changed},
+		{name: "preserve conflict", canonical: drifted, remote: changed, resolution: "preserve", wantCanonical: drifted},
+		{name: "replace conflict", canonical: drifted, remote: changed, resolution: "replace", wantCanonical: changed},
+		{name: "preserve unresolved baseline", canonical: drifted, remote: changed, unresolved: true, resolution: "preserve", wantCanonical: drifted},
+		{name: "replace unresolved baseline", canonical: drifted, remote: changed, unresolved: true, resolution: "replace", wantCanonical: changed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			canonicalPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+			if err := os.WriteFile(canonicalPath, []byte(tt.canonical), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tt.unresolved {
+				setUpdateBaselines(t, proj, "", "")
+			} else if tt.preservedBaseline {
+				setUpdateBaselines(t, proj, hashUpdateContent(t, tt.canonical), hashUpdateContent(t, testSkillMD))
+			}
+			srv := fakeRepoServer(t, tt.remote)
+			defer stubFetchClient(srv)()
+
+			var out, errOut bytes.Buffer
+			code := Main([]string{"update", "-y", "-p", "--content", "pdf=" + tt.resolution}, &out, &errOut)
+			if code != ExitOK {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+			}
+			data, err := os.ReadFile(canonicalPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != tt.wantCanonical {
+				t.Errorf("canonical content = %q, want %q", data, tt.wantCanonical)
+			}
+			lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := lk.Skills["pdf"]
+			wantLocal := hashUpdateContent(t, tt.wantCanonical)
+			wantRemote := hashUpdateContent(t, tt.remote)
+			if entry.ComputedHash != wantLocal || entry.RemoteHash != wantRemote {
+				t.Errorf("baselines = local %q remote %q, want local %q remote %q", entry.ComputedHash, entry.RemoteHash, wantLocal, wantRemote)
+			}
+		})
+	}
+}
+
+func TestUpdateContentKeyValidation(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	tests := []struct {
+		name    string
+		args    []string
+		wantErr string
+	}{
+		{name: "unknown key", args: []string{"--content", "pdf=preserve", "--content", "ghost=preserve"}, wantErr: "unknown skill key"},
+		{name: "duplicate qualified alias", args: []string{"--content", "pdf=preserve", "--content", "project:pdf=replace"}, wantErr: "duplicate --content assignment"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			canonicalPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+			if err := os.WriteFile(canonicalPath, []byte(drifted), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			srv := fakeRepoServer(t, testSkillMD)
+			defer stubFetchClient(srv)()
+			args := append([]string{"update", "-y", "-p"}, tt.args...)
+
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitUsage {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+			}
+			if !strings.Contains(errOut.String(), tt.wantErr) {
+				t.Errorf("stderr = %q, want %q", errOut.String(), tt.wantErr)
+			}
+			data, err := os.ReadFile(canonicalPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != drifted {
+				t.Errorf("content changed during key validation: %q", data)
+			}
+		})
+	}
+}
+
+func TestUpdateFilterSkipsUnresolvedUnselectedSkill(t *testing.T) {
+	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+	lockPath := filepath.Join(proj, "unpx-lock.json")
+	lk, err := lockReadForTest(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lk.Skills["broken"] = lock.Entry{
+		Source: "owner/broken", SourceURL: "https://github.com/owner/broken", SourceType: "github",
+	}
+	if err := lock.Write(lockPath, lk); err != nil {
+		t.Fatal(err)
+	}
+	srv := fakeRepoServer(t, testSkillMD)
+	defer stubFetchClient(srv)()
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"update", "-y", "-p", "pdf"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+}
+
+func TestUpdateLocalSourceDrift(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+	canonicalPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+	if err := os.WriteFile(canonicalPath, []byte(drifted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(proj, "unpx-lock.json")
+	lk, err := lockReadForTest(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := lk.Skills["pdf"]
+	entry.Source = proj
+	entry.SourceURL = ""
+	entry.SourceType = "local"
+	entry.RemoteHash = ""
+	lk.Skills["pdf"] = entry
+	if err := lock.Write(lockPath, lk); err != nil {
+		t.Fatal(err)
+	}
+
+	var checkOut, checkErr bytes.Buffer
+	if code := Main([]string{"check", "-y", "-p"}, &checkOut, &checkErr); code != ExitError {
+		t.Fatalf("check exit = %d, stderr = %q", code, checkErr.String())
+	}
+	if !strings.Contains(checkOut.String(), "local drift") || strings.Contains(checkOut.String(), "remote update") {
+		t.Errorf("local source state = %q", checkOut.String())
+	}
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"update", "-y", "-p", "--content", "pdf=preserve"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("update exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	data, err := os.ReadFile(canonicalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != drifted {
+		t.Errorf("preserve changed local source content: %q", data)
+	}
+	lk, err = lockReadForTest(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry = lk.Skills["pdf"]
+	if entry.ComputedHash != hashUpdateContent(t, drifted) || entry.RemoteHash != "" {
+		t.Errorf("local source baselines = %+v", entry)
+	}
+}
+
+func TestUpdateNormalizesLegacySkillPath(t *testing.T) {
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	for _, skillPath := range []string{"skills/pdf", "skills/pdf/SKILL.md"} {
+		t.Run(skillPath, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			lockPath := filepath.Join(proj, "unpx-lock.json")
+			lk, err := lockReadForTest(lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := lk.Skills["pdf"]
+			entry.SkillPath = skillPath
+			lk.Skills["pdf"] = entry
+			if err := lock.Write(lockPath, lk); err != nil {
+				t.Fatal(err)
+			}
+			payload := tarGzForAdd(t, "repo-main", map[string]string{"skills/pdf/SKILL.md": changed})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(payload)
+			}))
+			defer srv.Close()
+			defer stubFetchClient(srv)()
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+			}
+			data, err := os.ReadFile(filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != changed {
+				t.Errorf("canonical content = %q, want remote content", data)
+			}
+			lk, err = lockReadForTest(lockPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if lk.Skills["pdf"].SkillPath != skillPath {
+				t.Errorf("skillPath rewritten to %q", lk.Skills["pdf"].SkillPath)
+			}
+		})
+	}
+}
+
+func TestUpdateReportsPerSkillFailureAndContinues(t *testing.T) {
+	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+	brokenStore := filepath.Join(proj, ".agents", "skills", "broken")
+	if err := os.MkdirAll(brokenStore, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(brokenStore, "SKILL.md"), []byte(testSkillMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(proj, "unpx-lock.json")
+	lk, err := lockReadForTest(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseline := lk.Skills["pdf"].ComputedHash
+	lk.Skills["broken"] = lock.Entry{
+		Source: "owner/broken", SourceURL: "https://github.com/owner/broken", SourceType: "github",
+		ComputedHash: baseline, RemoteHash: baseline,
+	}
+	if err := lock.Write(lockPath, lk); err != nil {
+		t.Fatal(err)
+	}
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	payload := tarGzForAdd(t, "repo-main", map[string]string{"SKILL.md": changed})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "broken") {
+			http.Error(w, "broken source", http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	defer stubFetchClient(srv)()
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "failed to check broken") {
+		t.Errorf("missing per-skill failure: %q", out.String())
+	}
+	data, err := os.ReadFile(filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != changed {
+		t.Errorf("independent skill was not updated: %q", data)
 	}
 }
 
@@ -324,13 +811,12 @@ func TestCheckRepairsBrokenLink(t *testing.T) {
 	}
 }
 
-// TestCheckRemovesStrays verifies check removes a store folder and an agent
-// link that unpx made but never locked (SPEC.md Failure Atomicity).
-func TestCheckRemovesStrays(t *testing.T) {
+// TestCheckRemovesStagingArtifacts verifies check removes only provably
+// unpx-owned incomplete staging directories from the canonical store.
+func TestCheckRemovesStagingArtifacts(t *testing.T) {
 	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
 
-	// Stray store folder: present on disk, absent from the lock.
-	stray := filepath.Join(proj, ".agents", "skills", "stray-skill")
+	stray := filepath.Join(proj, ".agents", "skills", ".staging-interrupted")
 	if err := os.MkdirAll(stray, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -352,8 +838,32 @@ func TestCheckRemovesStrays(t *testing.T) {
 	}
 }
 
-// TestCheckKeepsForeignDirs verifies check never removes store folders that
-// don't look unpx-made (user-authored skills).
+// TestCheckKeepsCanonicalUntrackedSkill verifies check preserves valid
+// canonical user content that has no ownership record.
+func TestCheckKeepsCanonicalUntrackedSkill(t *testing.T) {
+	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+	untracked := filepath.Join(proj, ".agents", "skills", "untracked")
+	if err := os.MkdirAll(untracked, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(untracked, "SKILL.md"), []byte(testSkillMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := fakeRepoServer(t, testSkillMD)
+	defer stubFetchClient(srv)()
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"check", "-y", "-p"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	if _, err := os.Stat(filepath.Join(untracked, "SKILL.md")); err != nil {
+		t.Errorf("check removed canonical untracked skill: %v", err)
+	}
+	if strings.Contains(out.String(), "removing stray untracked") {
+		t.Errorf("canonical untracked skill reported as stray: %q", out.String())
+	}
+}
+
 func TestCheckKeepsForeignDirs(t *testing.T) {
 	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
 
@@ -413,6 +923,112 @@ func TestCheckReportsOutdated(t *testing.T) {
 // bug: the store is shared with npx skills (Decision 8), so check must never
 // remove a folder the upstream lock owns, even though unpx's lock does not
 // list it. This bug deleted real user installs during development.
+func TestCheckDistinguishesCanonicalDriftStates(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	tests := []struct {
+		name              string
+		canonical         string
+		remote            string
+		preservedBaseline bool
+		wantState         string
+		wantExit          int
+	}{
+		{name: "remote update", canonical: testSkillMD, remote: changed, wantState: "remote update", wantExit: ExitError},
+		{name: "local drift", canonical: drifted, remote: testSkillMD, wantState: "local drift", wantExit: ExitError},
+		{name: "content conflict", canonical: drifted, remote: changed, wantState: "content conflict", wantExit: ExitError},
+		{name: "preserved local current", canonical: drifted, remote: testSkillMD, preservedBaseline: true, wantExit: ExitOK},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			canonicalPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+			if err := os.WriteFile(canonicalPath, []byte(tt.canonical), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if tt.preservedBaseline {
+				localHash, err := computeHash(filepath.Dir(canonicalPath))
+				if err != nil {
+					t.Fatal(err)
+				}
+				setUpdateBaselines(t, proj, localHash, hashUpdateContent(t, tt.remote))
+			}
+			srv := fakeRepoServer(t, tt.remote)
+			defer stubFetchClient(srv)()
+
+			var out, errOut bytes.Buffer
+			code := Main([]string{"check", "-y", "-p"}, &out, &errOut)
+			if code != tt.wantExit {
+				t.Fatalf("exit = %d, want %d, stdout = %q, stderr = %q", code, tt.wantExit, out.String(), errOut.String())
+			}
+			if tt.wantState != "" && !strings.Contains(out.String(), tt.wantState) {
+				t.Errorf("stdout = %q, want state %q", out.String(), tt.wantState)
+			}
+			data, err := os.ReadFile(canonicalPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != tt.canonical {
+				t.Errorf("check changed canonical content: %q", data)
+			}
+		})
+	}
+}
+
+func TestCheckReconcilesUnresolvedBaselines(t *testing.T) {
+	drifted := "---\nname: pdf\ndescription: local\n---\n\n# local edits\n"
+	tests := []struct {
+		name          string
+		canonical     string
+		missing       bool
+		wantState     string
+		wantExit      int
+		wantReconcile bool
+	}{
+		{name: "equal content", canonical: testSkillMD, wantExit: ExitOK, wantReconcile: true},
+		{name: "different content", canonical: drifted, wantState: "unresolved baseline", wantExit: ExitError},
+		{name: "unavailable canonical content", canonical: testSkillMD, missing: true, wantState: "failed to check", wantExit: ExitError},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			setUpdateBaselines(t, proj, "", "")
+			canonicalPath := filepath.Join(proj, ".agents", "skills", "pdf", "SKILL.md")
+			if tt.missing {
+				if err := os.RemoveAll(filepath.Dir(canonicalPath)); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(canonicalPath, []byte(tt.canonical), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			srv := fakeRepoServer(t, testSkillMD)
+			defer stubFetchClient(srv)()
+
+			var out, errOut bytes.Buffer
+			code := Main([]string{"check", "-y", "-p"}, &out, &errOut)
+			if code != tt.wantExit {
+				t.Fatalf("exit = %d, want %d, stdout = %q, stderr = %q", code, tt.wantExit, out.String(), errOut.String())
+			}
+			if tt.wantState != "" && !strings.Contains(out.String(), tt.wantState) {
+				t.Errorf("stdout = %q, want %q", out.String(), tt.wantState)
+			}
+			lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			entry := lk.Skills["pdf"]
+			if tt.wantReconcile {
+				want := hashUpdateContent(t, testSkillMD)
+				if entry.ComputedHash != want || entry.RemoteHash != want {
+					t.Errorf("reconciled baselines = local %q remote %q, want %q", entry.ComputedHash, entry.RemoteHash, want)
+				}
+			} else if entry.ComputedHash != "" || entry.RemoteHash != "" {
+				t.Errorf("unresolved baselines were invented: %+v", entry)
+			}
+		})
+	}
+}
+
 func TestCheckKeepsUpstreamManagedSkills(t *testing.T) {
 	proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
 

@@ -2,12 +2,11 @@
 // and `unpx skills check` at parity with upstream update.ts @ 57217cf within
 // the v1 fetch scope (SPEC.md Source Coverage: HTTP only, no git clone).
 //
-// Detection: each locked skill's source is re-fetched over HTTP and its
-// skill folder re-hashed; a mismatch with the lock's computedHash means an
-// update. update reinstalls (copies stay copies per the lock's mode field);
-// check only reports and exits 1 when anything is outdated (upstream
-// runUpdate check mode). check additionally repairs links/junctions whose
-// target is missing and removes unpx-made strays (Failure Atomicity).
+// Detection compares current canonical and fetched content with independent
+// schema v2 baselines. update installs routine remote updates and applies
+// explicit replace/preserve resolutions; check reports every actionable state
+// without changing canonical content. check additionally repairs broken
+// links/junctions and removes only unpx-owned staging artifacts.
 package cli
 
 import (
@@ -19,23 +18,55 @@ import (
 	"strings"
 	"unpx/internal/link"
 	"unpx/internal/lock"
+	"unpx/internal/prompt"
 	"unpx/internal/source"
-	"unpx/internal/uplock"
 )
 
 // updateOptions carries the parsed update/check flags (upstream
 // parseUpdateOptions).
 type updateOptions struct {
-	global  bool
-	project bool
-	yes     bool
-	skills  []string // positional skill filter
+	global      bool
+	project     bool
+	yes         bool
+	skills      []string // positional skill filter
+	content     map[string]string
+	contentKeys []string
+	interactive bool
+	picker      adoptPicker
+}
+
+type updateUsageError struct{ message string }
+
+func (e *updateUsageError) Error() string { return e.message }
+
+func updateUsagef(format string, args ...any) error {
+	return &updateUsageError{message: fmt.Sprintf(format, args...)}
+}
+
+type updateSkillState string
+
+const (
+	updateCurrent            updateSkillState = "current"
+	updateRemote             updateSkillState = "remote update"
+	updateLocalDrift         updateSkillState = "local drift"
+	updateContentConflict    updateSkillState = "content conflict"
+	updateUnresolvedBaseline updateSkillState = "unresolved baseline"
+)
+
+type updateInspection struct {
+	state       updateSkillState
+	currentHash string
+	remoteHash  string
+	fetchedRoot string
+	cleanup     func()
+	reconcile   bool
 }
 
 // parseUpdateArgs parses argv for update and check.
 func parseUpdateArgs(argv []string) (*updateOptions, error) {
-	o := &updateOptions{}
-	for _, a := range argv {
+	o := &updateOptions{content: map[string]string{}}
+	for i := 0; i < len(argv); i++ {
+		a := argv[i]
 		switch a {
 		case "-g", "--global":
 			o.global = true
@@ -43,7 +74,21 @@ func parseUpdateArgs(argv []string) (*updateOptions, error) {
 			o.project = true
 		case "-y", "--yes":
 			o.yes = true
+		case "--content":
+			if i+1 == len(argv) {
+				return nil, errors.New("--content requires a value")
+			}
+			i++
+			if err := o.addContent(argv[i]); err != nil {
+				return nil, err
+			}
 		default:
+			if strings.HasPrefix(a, "--content=") {
+				if err := o.addContent(strings.TrimPrefix(a, "--content=")); err != nil {
+					return nil, err
+				}
+				continue
+			}
 			if strings.HasPrefix(a, "-") {
 				return nil, fmt.Errorf("unknown flag %q", a)
 			}
@@ -51,6 +96,19 @@ func parseUpdateArgs(argv []string) (*updateOptions, error) {
 		}
 	}
 	return o, nil
+}
+
+func (o *updateOptions) addContent(assignment string) error {
+	key, resolution, ok := strings.Cut(assignment, "=")
+	if !ok || key == "" || resolution != "replace" && resolution != "preserve" {
+		return fmt.Errorf("invalid --content assignment %q; use <skill>=<replace|preserve>", assignment)
+	}
+	if _, exists := o.content[key]; exists {
+		return fmt.Errorf("duplicate --content assignment for %q", key)
+	}
+	o.content[key] = resolution
+	o.contentKeys = append(o.contentKeys, key)
+	return nil
 }
 
 // runUpdate is the `update` entry point.
@@ -72,9 +130,18 @@ func runUpdateCheck(argv []string, out, errOut io.Writer, checkOnly bool) int {
 		_, _ = fmt.Fprintln(errOut, err)
 		return ExitUsage
 	}
+	if checkOnly && len(opts.content) > 0 {
+		_, _ = fmt.Fprintln(errOut, "--content is only valid for update")
+		return ExitUsage
+	}
+	opts.interactive, opts.picker = adoptInteraction()
 	code, err := runUpdateFlow(opts, out, checkOnly)
 	if err != nil {
 		_, _ = fmt.Fprintln(errOut, err)
+		var usage *updateUsageError
+		if errors.As(err, &usage) {
+			return ExitUsage
+		}
 		return ExitError
 	}
 	return code
@@ -103,25 +170,42 @@ func runUpdateFlow(opts *updateOptions, out io.Writer, checkOnly bool) (int, err
 	if err != nil {
 		return ExitError, err
 	}
-
-	outdated := 0
+	var globals []bool
 	if scope == "global" || scope == "both" {
-		n, err := updateScope(true, opts, out, checkOnly)
-		if err != nil {
-			return ExitError, err
-		}
-		outdated += n
+		globals = append(globals, true)
 	}
 	if scope == "project" || scope == "both" {
-		n, err := updateScope(false, opts, out, checkOnly)
+		globals = append(globals, false)
+	}
+	plans := make([]*updateScopePlan, 0, len(globals))
+	for _, global := range globals {
+		plan, err := prepareUpdateScope(global, opts)
 		if err != nil {
 			return ExitError, err
 		}
-		outdated += n
+		plans = append(plans, plan)
+		defer plan.cleanup()
+	}
+	if !checkOnly {
+		if err := resolveUpdateWorks(opts, plans); err != nil {
+			return ExitError, err
+		}
 	}
 
-	if checkOnly && outdated > 0 {
-		_, _ = fmt.Fprintf(out, "%d skill(s) can be updated; run unpx skills update to install\n", outdated)
+	actionable, failed := 0, 0
+	for _, plan := range plans {
+		n, f, err := plan.execute(out, checkOnly)
+		if err != nil {
+			return ExitError, err
+		}
+		actionable += n
+		failed += f
+	}
+	if checkOnly && actionable+failed > 0 {
+		_, _ = fmt.Fprintf(out, "%d skill(s) can be updated; run unpx skills update to install\n", actionable+failed)
+		return ExitError, nil
+	}
+	if failed > 0 {
 		return ExitError, nil
 	}
 	return ExitOK, nil
@@ -131,16 +215,6 @@ func runUpdateFlow(opts *updateOptions, out io.Writer, checkOnly bool) (int, err
 // resolveUpdateScope). With -y or no TTY: project when the cwd has a
 // project lock or store skills, else global. Flags win first.
 func resolveUpdateScope(opts *updateOptions, _ io.Writer) (string, error) {
-	if len(opts.skills) > 0 {
-		switch {
-		case opts.global:
-			return "global", nil
-		case opts.project:
-			return "project", nil
-		default:
-			return "both", nil
-		}
-	}
 	if opts.global && opts.project {
 		return "both", nil
 	}
@@ -149,6 +223,9 @@ func resolveUpdateScope(opts *updateOptions, _ io.Writer) (string, error) {
 	}
 	if opts.project {
 		return "project", nil
+	}
+	if len(opts.skills) > 0 {
+		return "both", nil
 	}
 	// Non-interactive default (upstream: hasProjectSkills() ? project : global).
 	// unpx's prompt seam is not wired for update yet; follow the -y/non-TTY
@@ -180,131 +257,336 @@ func hasProjectSkills() bool {
 	return false
 }
 
-// updateScope updates (or check-reports) every locked skill in one scope.
-// Returns the number of skills found outdated in check mode.
-func updateScope(global bool, opts *updateOptions, out io.Writer, checkOnly bool) (int, error) {
+type updateScopePlan struct {
+	global   bool
+	lockPath string
+	storeDir string
+	lock     *lock.File
+	release  func()
+	selected map[string]bool
+	works    []updateWork
+	failures []updateFailure
+	cleanups []func()
+}
+
+type updateFailure struct {
+	name string
+	err  error
+}
+
+type updateWork struct {
+	name       string
+	entry      lock.Entry
+	inspection *updateInspection
+	resolution string
+}
+
+func prepareUpdateScope(global bool, opts *updateOptions) (*updateScopePlan, error) {
 	lp, err := lockPath(global)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
 	storeDir, err := canonicalSkillsDir(global)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-
 	release, err := lock.Acquire(lp)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	defer release()
-
 	lk, err := lock.Read(lp)
 	if err != nil {
-		return 0, err
+		release()
+		return nil, err
 	}
-
-	outdated := 0
+	plan := &updateScopePlan{
+		global: global, lockPath: lp, storeDir: storeDir, lock: lk, release: release,
+		selected: map[string]bool{},
+	}
 	for _, name := range sortedKeys(lk) {
 		if !matchesFilter(name, opts.skills) {
 			continue
 		}
+		plan.selected[name] = true
 		entry := lk.Skills[name]
-		changed, newHash, fetchedRoot, cleanup, err := checkSkillForUpdate(name, entry, storeDir)
+		inspection, err := inspectSkillForUpdate(name, entry, storeDir)
 		if err != nil {
-			_, _ = fmt.Fprintf(out, "  x failed to check %s: %v\n", name, err)
+			plan.failures = append(plan.failures, updateFailure{name: name, err: err})
 			continue
 		}
-		if cleanup != nil {
-			defer cleanup()
+		if inspection.cleanup != nil {
+			plan.cleanups = append(plan.cleanups, inspection.cleanup)
 		}
-		if !changed {
-			continue
-		}
-		if checkOnly {
-			_, _ = fmt.Fprintf(out, "  ↑ %s has an update\n", name)
-			outdated++
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "Updating %s…\n", name)
-		agentHashes, err := reinstallSkill(name, entry, fetchedRoot, storeDir, global)
-		if err != nil {
-			return outdated, fmt.Errorf("update %s: %w", name, err)
-		}
-		entry.ComputedHash = newHash
-		if entry.SourceType != string(source.TypeLocal) {
-			entry.RemoteHash = newHash
-		}
-		entry.AgentHashes = agentHashes
-		lk.Skills[name] = entry
-		if err := lock.Write(lp, lk); err != nil {
-			return outdated, err
+		if inspection.reconcile || inspection.state != updateCurrent {
+			plan.works = append(plan.works, updateWork{name: name, entry: entry, inspection: inspection})
 		}
 	}
-
-	if checkOnly {
-		if err := repairScope(lk, storeDir, global, out); err != nil {
-			return outdated, err
-		}
-	}
-	return outdated, nil
+	return plan, nil
 }
 
-// checkSkillForUpdate re-fetches the skill's source and reports whether the
-// content changed. Returns the new hash and the fetched skill root (valid
-// until cleanup runs) so update can reinstall without a second fetch.
-func checkSkillForUpdate(name string, entry lock.Entry, storeDir string) (changed bool, newHash, root string, cleanup func(), err error) {
-	// Local sources have no remote to check: drift is the on-disk hash.
-	if entry.SourceType == string(source.TypeLocal) {
-		storePath := filepath.Join(storeDir, name)
-		h, herr := computeHash(storePath)
-		if herr != nil {
-			// Link mode: hash the linked source.
-			resolved, rerr := filepath.EvalSymlinks(storePath)
-			if rerr != nil {
-				return false, "", "", nil, fmt.Errorf("read local skill: %w", herr)
+func (p *updateScopePlan) cleanup() {
+	for _, cleanup := range p.cleanups {
+		cleanup()
+	}
+	p.release()
+}
+
+func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, error) {
+	actionable := 0
+	for _, failure := range p.failures {
+		_, _ = fmt.Fprintf(out, "  x failed to check %s: %v\n", failure.name, failure.err)
+	}
+	failed := len(p.failures)
+	for _, work := range p.works {
+		entry := work.entry
+		inspection := work.inspection
+		if checkOnly {
+			if inspection.reconcile {
+				entry.ComputedHash = inspection.currentHash
+				if entry.SourceType != string(source.TypeLocal) {
+					entry.RemoteHash = inspection.remoteHash
+				}
+				p.lock.Skills[work.name] = entry
+				if err := lock.Write(p.lockPath, p.lock); err != nil {
+					return actionable, failed, err
+				}
+				continue
 			}
-			h, herr = computeHash(resolved)
-			if herr != nil {
-				return false, "", "", nil, fmt.Errorf("hash local skill: %w", herr)
+			switch inspection.state {
+			case updateRemote:
+				_, _ = fmt.Fprintf(out, "  ↑ %s has an update (remote update)\n", work.name)
+			case updateLocalDrift:
+				_, _ = fmt.Fprintf(out, "  ! %s has local drift\n", work.name)
+			case updateContentConflict:
+				_, _ = fmt.Fprintf(out, "  ! %s has a content conflict\n", work.name)
+			case updateUnresolvedBaseline:
+				_, _ = fmt.Fprintf(out, "  ! %s has an unresolved baseline\n", work.name)
+			}
+			actionable++
+			continue
+		}
+
+		if inspection.reconcile || work.resolution == "preserve" {
+			entry.ComputedHash = inspection.currentHash
+			if entry.SourceType != string(source.TypeLocal) {
+				entry.RemoteHash = inspection.remoteHash
+			}
+		} else {
+			_, _ = fmt.Fprintf(out, "Updating %s…\n", work.name)
+			agentHashes, err := reinstallSkill(work.name, entry, inspection.fetchedRoot, p.storeDir, p.global)
+			if err != nil {
+				_, _ = fmt.Fprintf(out, "  x failed to update %s: %v\n", work.name, err)
+				failed++
+				continue
+			}
+			entry.ComputedHash = inspection.remoteHash
+			entry.RemoteHash = inspection.remoteHash
+			entry.AgentHashes = agentHashes
+		}
+		p.lock.Skills[work.name] = entry
+		if err := lock.Write(p.lockPath, p.lock); err != nil {
+			return actionable, failed, err
+		}
+	}
+	if checkOnly {
+		if err := repairScope(p.lock, p.storeDir, p.global, out); err != nil {
+			return actionable, failed, err
+		}
+	}
+	return actionable, failed, nil
+}
+
+func resolveUpdateWorks(opts *updateOptions, plans []*updateScopePlan) error {
+	type target struct {
+		plan *updateScopePlan
+		work *updateWork
+	}
+	targets := map[string][]target{}
+	for _, plan := range plans {
+		byName := make(map[string]*updateWork, len(plan.works))
+		for i := range plan.works {
+			byName[plan.works[i].name] = &plan.works[i]
+		}
+		for name := range plan.selected {
+			targets[name] = append(targets[name], target{plan: plan, work: byName[name]})
+		}
+	}
+
+	assigned := map[*updateWork]bool{}
+	for _, key := range opts.contentKeys {
+		resolution := opts.content[key]
+		scope, name, qualified := strings.Cut(key, ":")
+		var candidates []target
+		if qualified {
+			if scope != "global" && scope != "project" || name == "" || strings.Contains(name, ":") {
+				return updateUsagef("unknown skill key %q for --content", key)
+			}
+			for _, candidate := range targets[name] {
+				if candidate.plan.scope() == scope {
+					candidates = append(candidates, candidate)
+				}
+			}
+		} else {
+			name = key
+			candidates = targets[name]
+			if len(candidates) > 1 {
+				return updateUsagef("skill key %q is ambiguous; use global:%s or project:%s", key, name, name)
 			}
 		}
-		return h != entry.ComputedHash, h, "", nil, nil
+		if len(candidates) != 1 {
+			return updateUsagef("unknown skill key %q for --content", key)
+		}
+		work := candidates[0].work
+		if work == nil || !updateNeedsResolution(work.entry, work.inspection) {
+			return updateUsagef("--content is not applicable to %q", key)
+		}
+		if assigned[work] {
+			return updateUsagef("duplicate --content assignment for %q", key)
+		}
+		if err := validateUpdateResolution(work, resolution); err != nil {
+			return updateUsagef("--content is not applicable to %q: %v", key, err)
+		}
+		work.resolution = resolution
+		assigned[work] = true
 	}
 
-	fs, ferr := fetchSource(entry.SourceURL)
-	if ferr != nil {
-		fs, ferr = fetchSource(entry.Source)
+	for _, plan := range plans {
+		for i := range plan.works {
+			work := &plan.works[i]
+			if !updateNeedsResolution(work.entry, work.inspection) || work.resolution != "" {
+				continue
+			}
+			if !opts.interactive {
+				return updateUsagef("update requires --content %s=<replace|preserve> for %q", work.name, work.name)
+			}
+			choice, err := opts.picker.Select("content resolution for "+work.name, []prompt.Option{
+				{Value: "replace", Label: "replace with remote content"},
+				{Value: "preserve", Label: "preserve local content"},
+			})
+			if err != nil {
+				return fmt.Errorf("content resolution for %s: %w", work.name, err)
+			}
+			if err := validateUpdateResolution(work, choice); err != nil {
+				return fmt.Errorf("content resolution for %s: %w", work.name, err)
+			}
+			work.resolution = choice
+		}
 	}
-	if ferr != nil {
-		return false, "", "", nil, ferr
+	return nil
+}
+
+func validateUpdateResolution(work *updateWork, resolution string) error {
+	if resolution != "replace" && resolution != "preserve" {
+		return fmt.Errorf("unknown resolution %q", resolution)
+	}
+	if resolution == "replace" && work.entry.SourceType == string(source.TypeLocal) {
+		return errors.New("local source has no remote content")
+	}
+	if resolution == "preserve" && work.inspection.currentHash == "" {
+		return errors.New("canonical content is unavailable")
+	}
+	return nil
+}
+
+func (p *updateScopePlan) scope() string {
+	if p.global {
+		return "global"
+	}
+	return "project"
+}
+
+func updateNeedsResolution(entry lock.Entry, inspection *updateInspection) bool {
+	if inspection.state == updateLocalDrift || inspection.state == updateContentConflict || inspection.state == updateUnresolvedBaseline {
+		return true
+	}
+	return inspection.state == updateRemote && entry.ComputedHash != entry.RemoteHash
+}
+
+// inspectSkillForUpdate hashes canonical and fetched content once and
+// classifies their differences against the independent schema v2 baselines.
+func inspectSkillForUpdate(name string, entry lock.Entry, storeDir string) (*updateInspection, error) {
+	inspection := &updateInspection{state: updateCurrent}
+	storePath := filepath.Join(storeDir, name)
+	currentHash, currentErr := computeHash(storePath)
+	if currentErr != nil {
+		resolved, err := filepath.EvalSymlinks(storePath)
+		if err == nil {
+			currentHash, currentErr = computeHash(resolved)
+		}
+	}
+	inspection.currentHash = currentHash
+
+	if entry.SourceType == string(source.TypeLocal) {
+		if currentErr != nil {
+			return nil, fmt.Errorf("hash local skill: %w", currentErr)
+		}
+		if entry.ComputedHash == "" {
+			inspection.state = updateUnresolvedBaseline
+		} else if currentHash != entry.ComputedHash {
+			inspection.state = updateLocalDrift
+		}
+		return inspection, nil
+	}
+
+	fs, err := fetchSource(entry.SourceURL)
+	if err != nil {
+		fs, err = fetchSource(entry.Source)
+	}
+	if err != nil {
+		return nil, err
 	}
 	if fs.result == nil {
-		return false, "", "", nil, errors.New("update requires a remote source")
+		return nil, errors.New("update requires a remote source")
 	}
-	cl := func() { _ = os.RemoveAll(fs.result.TempDir) }
+	inspection.cleanup = func() { _ = os.RemoveAll(fs.result.TempDir) }
 
-	r := fs.result.RootDir
+	root := fs.result.RootDir
 	sub := entry.SkillPath
 	if sub == "" {
 		sub = fs.src.Subpath
 	}
 	if sub != "" {
-		r = filepath.Join(r, filepath.FromSlash(sub))
-		if st, serr2 := os.Stat(r); serr2 != nil || !st.IsDir() {
-			cl()
-			return false, "", "", nil, fmt.Errorf("skill path %q no longer in source", sub)
+		root = filepath.Join(root, filepath.FromSlash(sub))
+		info, err := os.Stat(root)
+		if err != nil {
+			inspection.cleanup()
+			return nil, fmt.Errorf("skill path %q no longer in source", sub)
+		}
+		if !info.IsDir() {
+			root = filepath.Dir(root)
 		}
 	}
 
-	h, herr := computeHash(r)
-	if herr != nil {
-		cl()
-		return false, "", "", nil, herr
+	remoteHash, err := computeHash(root)
+	if err != nil {
+		inspection.cleanup()
+		return nil, err
 	}
-	// Also count "store copy vanished" as needing an install.
-	_, statErr := os.Stat(filepath.Join(storeDir, name, "SKILL.md"))
-	changed = h != entry.ComputedHash || statErr != nil
-	return changed, h, r, cl, nil
+	inspection.remoteHash = remoteHash
+	inspection.fetchedRoot = root
+	if entry.ComputedHash == "" || entry.RemoteHash == "" {
+		if currentErr != nil {
+			inspection.cleanup()
+			return nil, fmt.Errorf("canonical content is unavailable: %w", currentErr)
+		}
+		if currentHash == remoteHash {
+			inspection.reconcile = true
+		} else {
+			inspection.state = updateUnresolvedBaseline
+		}
+		return inspection, nil
+	}
+	localDrift := currentErr != nil || currentHash != entry.ComputedHash
+	remoteUpdate := remoteHash != entry.RemoteHash
+	switch {
+	case localDrift && remoteUpdate:
+		inspection.state = updateContentConflict
+	case localDrift:
+		inspection.state = updateLocalDrift
+	case remoteUpdate:
+		inspection.state = updateRemote
+	}
+	return inspection, nil
 }
 
 // reinstallSkill replaces the store entry and re-links every agent dir per
@@ -360,65 +642,20 @@ func reinstallSkill(name string, entry lock.Entry, fetchedRoot, storeDir string,
 	return agentHashes, nil
 }
 
-// upstreamOwnedNames returns the skill names the upstream locks (global or
-// project) claim, so check never treats npx skills installs as strays.
-func upstreamOwnedNames(global bool) (map[string]bool, error) {
-	owned := map[string]bool{}
-	if global {
-		p, err := uplock.GlobalLockPath()
-		if err != nil {
-			return nil, err
-		}
-		f, err := uplock.ReadGlobal(p)
-		if err != nil {
-			return nil, err
-		}
-		for name := range f.Skills {
-			owned[name] = true
-		}
-		return owned, nil
-	}
-	f, err := uplock.ReadProject("skills-lock.json")
-	if err != nil {
-		return nil, err
-	}
-	for name := range f.Skills {
-		owned[name] = true
-	}
-	return owned, nil
-}
-
-// repairScope removes unpx-made strays (store folders and agent links the
-// lock does not list) and re-links broken agent links/junctions whose
-// target is missing (SPEC.md Failure Atomicity + M4).
+// repairScope removes unpx-owned staging artifacts and re-links broken agent
+// links/junctions whose target is missing. Canonical untracked skills survive.
 func repairScope(lk *lock.File, storeDir string, global bool, out io.Writer) error {
-	// The store is shared with npx skills (Decision 8): names owned by the
-	// upstream locks are never strays. Read-only; errors mean "no upstream
-	// skills known" only when the file is missing — anything else fails loud.
-	upstreamOwned, err := upstreamOwnedNames(global)
-	if err != nil {
-		return err
-	}
-
-	// Store strays: folders with a SKILL.md that neither lock lists.
+	// Only unpx's own staging directories are provably incomplete artifacts.
+	// Every other canonical directory may be adoptable user content.
 	entries, err := os.ReadDir(storeDir)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), ".staging-") {
 			continue
 		}
 		dir := filepath.Join(storeDir, e.Name())
-		if _, ok := lk.Skills[e.Name()]; ok {
-			continue
-		}
-		if upstreamOwned[e.Name()] {
-			continue
-		}
-		if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); err != nil {
-			continue // not unpx-made; never touch user folders
-		}
 		_, _ = fmt.Fprintf(out, "  - removing stray %s\n", e.Name())
 		if err := os.RemoveAll(dir); err != nil {
 			return fmt.Errorf("remove stray %s: %w", e.Name(), err)
