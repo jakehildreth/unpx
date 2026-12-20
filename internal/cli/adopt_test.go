@@ -2613,6 +2613,96 @@ func TestAdoptEarlySourceFailuresPreserveKeyedPath(t *testing.T) {
 	}
 }
 
+func TestAdoptInteractiveBlankManualSourcePreservesKeyedPath(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	canonical := writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"skills":[]}`))
+	}))
+	defer server.Close()
+	defer stubFindAPI(t, server.URL)()
+	candidate := &adoptCandidate{Name: "pdf", Scope: "project", Origin: "untracked", CanonicalPath: canonical, Valid: true}
+	picker := &fakeAdoptPicker{selectAnswers: []string{"manual"}, inputAnswers: []string{""}}
+	envelope := &adoptEnvelope{Version: 1, Command: "adopt"}
+	prepareAdoptCandidate(candidate, envelope, map[string]adoptPrepared{}, fetch.Options{}, nil,
+		map[string]string{candidate.Selector(): "skills/pdf"}, true, picker)
+	if len(envelope.Results) != 1 {
+		t.Fatalf("blank manual source results = %+v", envelope.Results)
+	}
+	result := envelope.Results[0]
+	if result.Error == nil || result.Error.Code != "source-not-found" ||
+		result.Error.Details["source"] != nil || result.Error.Details["path"] != "skills/pdf" ||
+		result.Source != nil || result.Path == nil || *result.Path != "skills/pdf" {
+		t.Errorf("blank manual source result = %+v", result)
+	}
+}
+
+func TestAdoptUntrackedDistBuildDuplicates(t *testing.T) {
+	setup := func(t *testing.T) string {
+		isolateGlobal(t)
+		project := t.TempDir()
+		chdir(t, project)
+		const skillMD = "---\nname: pdf\ndescription: PDF tools\n---\n"
+		writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", skillMD)
+		payload := tarGzForAdd(t, "repo-main", map[string]string{
+			"skills/pdf/SKILL.md": skillMD,
+			"dist/pdf/SKILL.md":   skillMD,
+			"build/pdf/SKILL.md":  skillMD,
+		})
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/search":
+				_, _ = w.Write([]byte(`{"skills":[{"id":"one","name":"pdf","source":"owner/repo"}]}`))
+			case "/owner/repo/tar.gz/HEAD":
+				_, _ = w.Write(payload)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(server.Close)
+		t.Cleanup(stubFindAPI(t, server.URL))
+		t.Cleanup(stubFetchClient(server))
+		return project
+	}
+
+	t.Run("dist and build duplicates prevent shallow auto selection", func(t *testing.T) {
+		setup(t)
+		var out, errOut bytes.Buffer
+		if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitError {
+			t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+		}
+		envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+		if len(envelope.Results) != 1 || envelope.Results[0].Error == nil || envelope.Results[0].Error.Code != "path-required" {
+			t.Errorf("dist/build duplicate result = %+v", envelope)
+		}
+	})
+
+	for _, path := range []string{"dist/pdf", "build/pdf"} {
+		t.Run("explicit "+path, func(t *testing.T) {
+			project := setup(t)
+			var out, errOut bytes.Buffer
+			args := []string{"adopt", "pdf", "-p", "-y", "--json", "--source", "pdf=owner/repo", "--path", "pdf=" + path}
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+			}
+			envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+			if len(envelope.Results) != 1 || envelope.Results[0].Status != "adopted" ||
+				envelope.Results[0].Path == nil || *envelope.Results[0].Path != path {
+				t.Errorf("explicit %s result = %+v", path, envelope)
+			}
+			adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if adopted.Skills["pdf"].SkillPath != path {
+				t.Errorf("explicit %s lock entry = %+v", path, adopted.Skills["pdf"])
+			}
+		})
+	}
+}
+
 func TestAdoptNpxTransfersOwnership(t *testing.T) {
 	isolateGlobal(t)
 	project := t.TempDir()

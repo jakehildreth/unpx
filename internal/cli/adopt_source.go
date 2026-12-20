@@ -318,7 +318,7 @@ func resolveAdoptInteractiveManual(candidate *adoptCandidate, localHash, pathFil
 		return adoptResolution{}, &adoptError{
 			Code:    "source-not-found",
 			Message: fmt.Sprintf("no skills.sh source found for %q; use --source <skill>=<owner/repo>", candidate.Selector()),
-			Details: map[string]any{},
+			Details: adoptSourceDetails(lock.Entry{SkillPath: pathFilter}),
 		}
 	}
 	path, err := picker.Input("repository path for " + candidate.Selector() + " (optional)")

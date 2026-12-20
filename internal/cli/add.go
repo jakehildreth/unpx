@@ -727,7 +727,7 @@ func findFallbackSkillDirsWithLimit(dir string, depth int, realRoot string, maxD
 		dirs = append(dirs, dir)
 	}
 	for _, entry := range entries {
-		if !entry.IsDir() || fallbackSkipDirs[entry.Name()] {
+		if !entry.IsDir() || maxDepth >= 0 && fallbackSkipDirs[entry.Name()] {
 			continue
 		}
 		dirs = append(dirs, findFallbackSkillDirsWithLimit(filepath.Join(dir, entry.Name()), depth+1, realRoot, maxDepth, definitionExists)...)
