@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"unpx/internal/agents"
 	"unpx/internal/lock"
@@ -82,6 +83,15 @@ func (e listEntry) MarshalJSON() ([]byte, error) {
 		}
 		return &value
 	}
+	optionalMetadata := func(value string) any {
+		if value != "" {
+			return value
+		}
+		if e.ManagedBy == "" {
+			return json.RawMessage("null")
+		}
+		return nil
+	}
 	var path *string
 	if e.Status != "missing" {
 		path = &e.Path
@@ -92,15 +102,15 @@ func (e listEntry) MarshalJSON() ([]byte, error) {
 		Scope       string   `json:"scope"`
 		Agents      []string `json:"agents"`
 		Source      *string  `json:"source"`
-		SourceURL   *string  `json:"sourceUrl"`
+		SourceURL   any      `json:"sourceUrl,omitempty"`
 		SourceType  *string  `json:"sourceType"`
-		RenamedFrom *string  `json:"renamedFrom"`
+		RenamedFrom any      `json:"renamedFrom,omitempty"`
 		Status      string   `json:"status,omitempty"`
 		ManagedBy   *string  `json:"managedBy"`
 	}{
 		Name: e.Name, Path: path, Scope: e.Scope, Agents: e.Agents,
-		Source: optional(e.Source), SourceURL: optional(e.SourceURL),
-		SourceType: optional(e.SourceType), RenamedFrom: optional(e.RenamedFrom),
+		Source: optional(e.Source), SourceURL: optionalMetadata(e.SourceURL),
+		SourceType: optional(e.SourceType), RenamedFrom: optionalMetadata(e.RenamedFrom),
 		Status: e.Status, ManagedBy: optional(e.ManagedBy),
 	})
 }
@@ -220,7 +230,7 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 }
 
 // discoverCanonicalSkills returns valid skills in the canonical store. A
-// directory without readable name and description frontmatter is not a skill.
+// directory without readable string name and description frontmatter is not a skill.
 func discoverCanonicalSkills(storeDir, scope string) ([]listEntry, error) {
 	dirs, err := os.ReadDir(storeDir)
 	if err != nil {
@@ -233,13 +243,16 @@ func discoverCanonicalSkills(storeDir, scope string) ([]listEntry, error) {
 	var skills []listEntry
 	for _, dir := range dirs {
 		path := filepath.Join(storeDir, dir.Name())
-		data, err := os.ReadFile(filepath.Join(path, "SKILL.md"))
+		skillFile, ok := findListSkillFile(path)
+		if !ok {
+			continue
+		}
+		data, err := os.ReadFile(skillFile)
 		if err != nil {
 			continue
 		}
-		name, _ := parseFrontmatterName(string(data))
-		description, _ := parseFrontmatterField(string(data), "description")
-		if name == "" || description == "" {
+		name, ok := parseListSkillDefinition(string(data))
+		if !ok {
 			continue
 		}
 		identity := sanitizeName(name)
@@ -253,15 +266,174 @@ func discoverCanonicalSkills(storeDir, scope string) ([]listEntry, error) {
 	return skills, nil
 }
 
-// findListLock correlates by exact name first, then normalized identity.
+// findListSkillFile matches SKILL.md case-insensitively, preferring the exact
+// upstream filename and then the first case variant in lexical order.
+func findListSkillFile(dir string) (string, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	fallback := ""
+	for _, entry := range entries {
+		if !strings.EqualFold(entry.Name(), "SKILL.md") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if entry.Name() == "SKILL.md" {
+			return path, true
+		}
+		if fallback == "" {
+			fallback = path
+		}
+	}
+	return fallback, fallback != ""
+}
+
+// parseListSkillDefinition applies upstream's frontmatter prefix tolerance and
+// requires string name and description fields. It is intentionally list-owned;
+// add discovery keeps its existing parser and semantics.
+func parseListSkillDefinition(raw string) (string, bool) {
+	body, ok := listFrontmatterBody(raw)
+	if !ok {
+		return "", false
+	}
+	fields := make(map[string]string)
+	lines := strings.Split(body, "\n")
+	for i := 0; i < len(lines); i++ {
+		line := strings.TrimSuffix(lines[i], "\r")
+		if line == "" || strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, found := strings.Cut(line, ":")
+		if !found || (key != "name" && key != "description") {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if value == ">" || value == "|" || value == ">-" || value == ">+" || value == "|-" || value == "|+" {
+			block := false
+			for i+1 < len(lines) {
+				next := lines[i+1]
+				if next == "" || strings.HasPrefix(next, " ") || strings.HasPrefix(next, "\t") {
+					if strings.TrimSpace(next) != "" {
+						block = true
+					}
+					i++
+					continue
+				}
+				break
+			}
+			if block {
+				fields[key] = "block"
+			}
+			continue
+		}
+		if parsed, ok := parseListYAMLString(value); ok {
+			fields[key] = parsed
+		}
+	}
+	name, nameOK := fields["name"]
+	description, descriptionOK := fields["description"]
+	if !nameOK || !descriptionOK || name == "" || description == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// listFrontmatterBody ports upstream frontmatterOffset and delimiter matching
+// for BOMs, blank lines, and HTML comments before the opening delimiter.
+func listFrontmatterBody(raw string) (string, bool) {
+	raw = strings.TrimPrefix(raw, "\ufeff")
+	offset := 0
+	for offset < len(raw) {
+		switch {
+		case strings.ContainsRune(" \t\r\n", rune(raw[offset])):
+			offset++
+		case strings.HasPrefix(raw[offset:], "<!--"):
+			end := strings.Index(raw[offset+4:], "-->")
+			if end < 0 {
+				return "", false
+			}
+			offset += 4 + end + 3
+		default:
+			goto delimiter
+		}
+	}
+
+delimiter:
+	if offset > 0 && raw[offset-1] != '\n' {
+		return "", false
+	}
+	text := raw[offset:]
+	var body string
+	switch {
+	case strings.HasPrefix(text, "---\n"):
+		body = text[4:]
+	case strings.HasPrefix(text, "---\r\n"):
+		body = text[5:]
+	default:
+		return "", false
+	}
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.TrimSuffix(line, "\r") == "---" {
+			return strings.Join(lines[:i], "\n"), true
+		}
+	}
+	return "", false
+}
+
+// parseListYAMLString accepts scalar YAML strings and rejects values that the
+// upstream YAML parser would produce as booleans, numbers, nulls, or collections.
+func parseListYAMLString(value string) (string, bool) {
+	if value == "" {
+		return "", false
+	}
+	if value[0] == '"' {
+		parsed, err := strconv.Unquote(value)
+		return parsed, err == nil
+	}
+	if value[0] == '\'' {
+		if len(value) < 2 || value[len(value)-1] != '\'' {
+			return "", false
+		}
+		return strings.ReplaceAll(value[1:len(value)-1], "''", "'"), true
+	}
+	if comment := strings.Index(value, " #"); comment >= 0 {
+		value = strings.TrimSpace(value[:comment])
+	}
+	lower := strings.ToLower(value)
+	if value == "" || lower == "true" || lower == "false" || lower == "null" || value == "~" ||
+		lower == ".inf" || lower == "+.inf" || lower == "-.inf" || lower == ".nan" {
+		return "", false
+	}
+	if _, err := strconv.ParseFloat(value, 64); err == nil {
+		return "", false
+	}
+	if _, err := strconv.ParseInt(value, 0, 64); err == nil {
+		return "", false
+	}
+	if strings.Contains(value, ": ") || strings.HasSuffix(value, ":") || strings.ContainsRune("[{}],&*!%@`", rune(value[0])) ||
+		strings.HasPrefix(value, "- ") || strings.HasPrefix(value, "? ") || strings.HasPrefix(value, ": ") {
+		return "", false
+	}
+	return value, true
+}
+
+// findListLock correlates by exact name, normalized lock key, or the original
+// frontmatter identity recorded for a renamed installation.
 func findListLock(locks map[string]listEntry, name string) (string, listEntry, bool) {
 	if e, ok := locks[name]; ok {
 		return name, e, true
 	}
 	identity := sanitizeName(name)
 	for _, key := range sortedListLockKeys(locks) {
-		if sanitizeName(key) == identity {
-			return key, locks[key], true
+		e := locks[key]
+		if sanitizeName(key) == identity || (e.RenamedFrom != "" && sanitizeName(e.RenamedFrom) == identity) {
+			return key, e, true
 		}
 	}
 	return "", listEntry{}, false

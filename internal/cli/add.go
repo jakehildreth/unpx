@@ -311,11 +311,6 @@ func skillDirName(root, rename string) string {
 
 // parseFrontmatterName extracts the frontmatter name (minimal).
 func parseFrontmatterName(content string) (string, string) {
-	return parseFrontmatterField(content, "name")
-}
-
-// parseFrontmatterField extracts a scalar field from minimal YAML frontmatter.
-func parseFrontmatterField(content, field string) (string, string) {
 	if !strings.HasPrefix(content, "---") {
 		return "", ""
 	}
@@ -328,7 +323,7 @@ func parseFrontmatterField(content, field string) (string, string) {
 		if !ok {
 			continue
 		}
-		if strings.TrimSpace(k) == field {
+		if strings.TrimSpace(k) == "name" {
 			return strings.Trim(strings.TrimSpace(v), `"'`), ""
 		}
 	}

@@ -21,10 +21,38 @@ func writeInventorySkill(t *testing.T, root, name string) {
 	}
 }
 
-func setupProjectInventory(t *testing.T) string {
+const mixedUnpxLock = `{"version":1,"skills":{
+	"unpx-only":{"source":"acme/unpx","sourceUrl":"https://github.com/acme/unpx","sourceType":"github","ref":"main","skillName":"original-unpx","agents":["claude-code"]},
+	"shared-skill":{"source":"acme/shared","sourceType":"github","agents":["codex"]},
+	"missing-unpx":{"source":"acme/missing-unpx","sourceType":"github"},
+	"shared-missing":{"source":"acme/shared-missing","sourceType":"github"}
+}}`
+
+const mixedNpxSkills = `{
+	"npx-only":{"source":"acme/npx","sourceType":"github"},
+	"shared-skill":{"source":"acme/shared-npx","sourceType":"github"},
+	"missing-npx":{"source":"acme/missing-npx","sourceType":"github"},
+	"shared-missing":{"source":"acme/shared-missing-npx","sourceType":"github"}
+}`
+
+func setupMixedInventory(t *testing.T, global bool) {
 	t.Helper()
 	root := t.TempDir()
+	cwd := root
 	store := filepath.Join(root, ".agents", "skills")
+	unpxPath := filepath.Join(root, "unpx-lock.json")
+	npxPath := filepath.Join(root, "skills-lock.json")
+	npxVersion := 2
+	if global {
+		t.Setenv("HOME", root)
+		t.Setenv("USERPROFILE", root)
+		state := filepath.Join(root, "xdg")
+		t.Setenv("XDG_STATE_HOME", state)
+		cwd = t.TempDir()
+		unpxPath = filepath.Join(state, "unpx", ".unpx-lock.json")
+		npxPath = filepath.Join(state, "skills", ".skill-lock.json")
+		npxVersion = 3
+	}
 	for _, name := range []string{"unpx-only", "npx-only", "shared-skill", "ponytail"} {
 		writeInventorySkill(t, store, name)
 	}
@@ -37,48 +65,32 @@ func setupProjectInventory(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(store, "invalid-skill", "SKILL.md"), []byte("not frontmatter"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-
-	unpxLock := `{"version":1,"skills":{
-		"unpx-only":{"source":"acme/unpx","sourceUrl":"https://github.com/acme/unpx","sourceType":"github","ref":"main","skillName":"original-unpx","agents":["claude-code"]},
-		"shared-skill":{"source":"acme/shared","sourceType":"github","agents":["codex"]},
-		"missing-unpx":{"source":"acme/missing-unpx","sourceType":"github"},
-		"shared-missing":{"source":"acme/shared-missing","sourceType":"github"}
-	}}`
-	if err := os.WriteFile(filepath.Join(root, "unpx-lock.json"), []byte(unpxLock), 0o644); err != nil {
-		t.Fatal(err)
+	for path, content := range map[string]string{
+		unpxPath: mixedUnpxLock,
+		npxPath:  fmt.Sprintf(`{"version":%d,"skills":%s}`, npxVersion, mixedNpxSkills),
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
 	}
-	npxLock := `{"version":2,"skills":{
-		"npx-only":{"source":"acme/npx","sourceType":"github"},
-		"shared-skill":{"source":"acme/shared-npx","sourceType":"github"},
-		"missing-npx":{"source":"acme/missing-npx","sourceType":"github"},
-		"shared-missing":{"source":"acme/shared-missing-npx","sourceType":"github"}
-	}}`
-	if err := os.WriteFile(filepath.Join(root, "skills-lock.json"), []byte(npxLock), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
 	oldWD, err := os.Getwd()
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chdir(root); err != nil {
+	if err := os.Chdir(cwd); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWD) })
-	return root
 }
 
-func TestListCanonicalInventoryProjectText(t *testing.T) {
-	setupProjectInventory(t)
-	var out, errOut bytes.Buffer
-	if code := Main([]string{"list"}, &out, &errOut); code != ExitOK {
-		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
-	}
-
+func mixedInventoryText(prefix string) string {
 	path := func(name string) string {
-		return "." + string(os.PathSeparator) + filepath.Join(".agents", "skills", name)
+		return prefix + string(os.PathSeparator) + filepath.Join(".agents", "skills", name)
 	}
-	want := "Tracked: in the lock file, on disk\n" +
+	return "Tracked: in the lock file, on disk\n" +
 		"  unpx\n" +
 		fmt.Sprintf("    shared-skill  %s\n", path("shared-skill")) +
 		fmt.Sprintf("    unpx-only     %s\n", path("unpx-only")) +
@@ -94,178 +106,286 @@ func TestListCanonicalInventoryProjectText(t *testing.T) {
 		"    shared-missing  Source: acme/shared-missing-npx\n" +
 		"\nUntracked: not in a lock file, on disk\n" +
 		fmt.Sprintf("  ponytail  %s\n", path("ponytail"))
-	if got := out.String(); got != want {
-		t.Errorf("output mismatch\n--- got ---\n%s\n--- want ---\n%s", got, want)
-	}
 }
 
-func TestListCanonicalInventoryProjectJSON(t *testing.T) {
-	setupProjectInventory(t)
-	var out, errOut bytes.Buffer
-	if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
-		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+func TestListCanonicalInventoryText(t *testing.T) {
+	tests := []struct {
+		name   string
+		global bool
+		prefix string
+	}{
+		{name: "project", prefix: "."},
+		{name: "global", global: true, prefix: "~"},
 	}
-
-	var rows []map[string]any
-	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
-		t.Fatalf("json parse: %v\n%s", err, out.String())
-	}
-	wantRelationships := [][2]string{
-		{"shared-skill", "unpx"},
-		{"unpx-only", "unpx"},
-		{"npx-only", "npx skills"},
-		{"shared-skill", "npx skills"},
-		{"missing-unpx", "unpx"},
-		{"shared-missing", "unpx"},
-		{"missing-npx", "npx skills"},
-		{"shared-missing", "npx skills"},
-		{"ponytail", ""},
-	}
-	if len(rows) != len(wantRelationships) {
-		t.Fatalf("row count = %d, want %d: %s", len(rows), len(wantRelationships), out.String())
-	}
-	for i, want := range wantRelationships {
-		if rows[i]["name"] != want[0] {
-			t.Errorf("row %d name = %v, want %q", i, rows[i]["name"], want[0])
-		}
-		managedBy := rows[i]["managedBy"]
-		if want[1] == "" {
-			if managedBy != nil {
-				t.Errorf("untracked managedBy = %v, want null", managedBy)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupMixedInventory(t, tt.global)
+			args := []string{"list"}
+			if tt.global {
+				args = append(args, "--global")
 			}
-		} else if managedBy != want[1] {
-			t.Errorf("row %d managedBy = %v, want %q", i, managedBy, want[1])
-		}
-	}
-
-	unpxOnly := rows[1]
-	if unpxOnly["source"] != "acme/unpx" || unpxOnly["sourceUrl"] != "https://github.com/acme/unpx" ||
-		unpxOnly["sourceType"] != "github" || unpxOnly["renamedFrom"] != "original-unpx" {
-		t.Errorf("unpx lock metadata not retained: %+v", unpxOnly)
-	}
-	agents, ok := unpxOnly["agents"].([]any)
-	if !ok || len(agents) != 1 || agents[0] != "claude-code" {
-		t.Errorf("unpx agents = %#v, want claude-code", unpxOnly["agents"])
-	}
-	if _, present := unpxOnly["status"]; present {
-		t.Errorf("installed row contains status: %+v", unpxOnly)
-	}
-
-	for _, i := range []int{4, 5, 6, 7} {
-		if rows[i]["path"] != nil || rows[i]["status"] != "missing" {
-			t.Errorf("missing row %d = %+v", i, rows[i])
-		}
-	}
-	untracked := rows[8]
-	for _, field := range []string{"source", "sourceUrl", "sourceType", "renamedFrom"} {
-		value, present := untracked[field]
-		if !present || value != nil {
-			t.Errorf("untracked %s = %#v (present %v), want null", field, value, present)
-		}
-	}
-	if untracked["path"] == nil {
-		t.Error("untracked installed path is null")
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			if want := mixedInventoryText(tt.prefix); out.String() != want {
+				t.Errorf("output mismatch\n--- got ---\n%s\n--- want ---\n%s", out.String(), want)
+			}
+		})
 	}
 }
 
-func setupGlobalInventory(t *testing.T) string {
-	t.Helper()
-	home := t.TempDir()
-	t.Setenv("HOME", home)
-	t.Setenv("USERPROFILE", home)
-	state := filepath.Join(home, "xdg")
-	t.Setenv("XDG_STATE_HOME", state)
+func TestListCanonicalInventoryJSON(t *testing.T) {
+	tests := []struct {
+		name   string
+		global bool
+	}{
+		{name: "project"},
+		{name: "global", global: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			setupMixedInventory(t, tt.global)
+			args := []string{"list", "--json"}
+			if tt.global {
+				args = append(args, "--global")
+			}
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatalf("json parse: %v\n%s", err, out.String())
+			}
+			wantRelationships := [][2]string{
+				{"shared-skill", "unpx"},
+				{"unpx-only", "unpx"},
+				{"npx-only", "npx skills"},
+				{"shared-skill", "npx skills"},
+				{"missing-unpx", "unpx"},
+				{"shared-missing", "unpx"},
+				{"missing-npx", "npx skills"},
+				{"shared-missing", "npx skills"},
+				{"ponytail", ""},
+			}
+			if len(rows) != len(wantRelationships) {
+				t.Fatalf("row count = %d, want %d: %s", len(rows), len(wantRelationships), out.String())
+			}
+			for i, want := range wantRelationships {
+				if rows[i]["name"] != want[0] {
+					t.Errorf("row %d name = %v, want %q", i, rows[i]["name"], want[0])
+				}
+				managedBy := rows[i]["managedBy"]
+				if want[1] == "" {
+					if managedBy != nil {
+						t.Errorf("untracked managedBy = %v, want null", managedBy)
+					}
+				} else if managedBy != want[1] {
+					t.Errorf("row %d managedBy = %v, want %q", i, managedBy, want[1])
+				}
+				if rows[i]["scope"] != tt.name {
+					t.Errorf("row %d scope = %v, want %q", i, rows[i]["scope"], tt.name)
+				}
+			}
 
-	store := filepath.Join(home, ".agents", "skills")
-	for _, name := range []string{"unpx-only", "npx-only", "shared-skill", "ponytail"} {
-		writeInventorySkill(t, store, name)
+			unpxOnly := rows[1]
+			if unpxOnly["source"] != "acme/unpx" || unpxOnly["sourceUrl"] != "https://github.com/acme/unpx" ||
+				unpxOnly["sourceType"] != "github" || unpxOnly["renamedFrom"] != "original-unpx" {
+				t.Errorf("unpx lock metadata not retained: %+v", unpxOnly)
+			}
+			for i, row := range rows {
+				if i == 1 || i == 8 {
+					continue
+				}
+				for _, field := range []string{"sourceUrl", "renamedFrom"} {
+					if value, present := row[field]; present {
+						t.Errorf("tracked/missing row %d %s = %#v, want omitted", i, field, value)
+					}
+				}
+			}
+			agents, ok := unpxOnly["agents"].([]any)
+			if !ok || len(agents) != 1 || agents[0] != "claude-code" {
+				t.Errorf("unpx agents = %#v, want claude-code", unpxOnly["agents"])
+			}
+			if _, present := unpxOnly["status"]; present {
+				t.Errorf("installed row contains status: %+v", unpxOnly)
+			}
+			for _, i := range []int{4, 5, 6, 7} {
+				if rows[i]["path"] != nil || rows[i]["status"] != "missing" {
+					t.Errorf("missing row %d = %+v", i, rows[i])
+				}
+			}
+			untracked := rows[8]
+			for _, field := range []string{"source", "sourceUrl", "sourceType", "renamedFrom"} {
+				value, present := untracked[field]
+				if !present || value != nil {
+					t.Errorf("untracked %s = %#v (present %v), want null", field, value, present)
+				}
+			}
+			if untracked["path"] == nil {
+				t.Error("untracked installed path is null")
+			}
+		})
 	}
-	if err := os.MkdirAll(filepath.Join(store, "not-a-skill"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	unpxLock := `{"version":1,"skills":{
-		"unpx-only":{"source":"acme/unpx","sourceType":"github","agents":["claude-code"]},
-		"shared-skill":{"source":"acme/shared","sourceType":"github","agents":["codex"]},
-		"missing-unpx":{"source":"acme/missing-unpx","sourceType":"github"},
-		"shared-missing":{"source":"acme/shared-missing","sourceType":"github"}
-	}}`
-	unpxPath := filepath.Join(state, "unpx", ".unpx-lock.json")
-	if err := os.MkdirAll(filepath.Dir(unpxPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(unpxPath, []byte(unpxLock), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	npxLock := `{"version":3,"skills":{
-		"npx-only":{"source":"acme/npx","sourceType":"github"},
-		"shared-skill":{"source":"acme/shared-npx","sourceType":"github"},
-		"missing-npx":{"source":"acme/missing-npx","sourceType":"github"},
-		"shared-missing":{"source":"acme/shared-missing-npx","sourceType":"github"}
-	}}`
-	npxPath := filepath.Join(state, "skills", ".skill-lock.json")
-	if err := os.MkdirAll(filepath.Dir(npxPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(npxPath, []byte(npxLock), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	oldWD, err := os.Getwd()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chdir(oldWD) })
-	return home
 }
 
-func TestListCanonicalInventoryGlobal(t *testing.T) {
-	setupGlobalInventory(t)
-	var out, errOut bytes.Buffer
-	if code := Main([]string{"list", "--global"}, &out, &errOut); code != ExitOK {
-		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+func TestListRenamedInstallCorrelation(t *testing.T) {
+	tests := []struct {
+		name      string
+		lockName  string
+		lockBody  string
+		managedBy string
+	}{
+		{
+			name:      "unpx",
+			lockName:  "unpx-lock.json",
+			lockBody:  `{"version":1,"skills":{"renamed-install":{"source":"acme/renamed","sourceType":"github","skillName":"original-skill"}}}`,
+			managedBy: "unpx",
+		},
+		{
+			name:      "npx",
+			lockName:  "skills-lock.json",
+			lockBody:  `{"version":2,"skills":{"renamed-install":{"source":"acme/renamed","sourceType":"github","skillName":"original-skill"}}}`,
+			managedBy: "npx skills",
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := filepath.Join(root, ".agents", "skills", "renamed-install")
+			if err := os.MkdirAll(store, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			content := "---\nname: original-skill\ndescription: Renamed installation\n---\n"
+			if err := os.WriteFile(filepath.Join(store, "SKILL.md"), []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(root, tt.lockName), []byte(tt.lockBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			oldWD, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chdir(root); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(oldWD) })
 
-	path := func(name string) string {
-		return "~" + string(os.PathSeparator) + filepath.Join(".agents", "skills", name)
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 1 {
+				t.Fatalf("rows = %s, want one tracked relationship", out.String())
+			}
+			row := rows[0]
+			if row["name"] != "original-skill" || row["managedBy"] != tt.managedBy {
+				t.Errorf("row = %+v", row)
+			}
+			if row["status"] != nil || row["path"] == nil {
+				t.Errorf("renamed install became missing or untracked: %+v", row)
+			}
+		})
 	}
-	want := "Tracked: in the lock file, on disk\n" +
-		"  unpx\n" +
-		fmt.Sprintf("    shared-skill  %s\n", path("shared-skill")) +
-		fmt.Sprintf("    unpx-only     %s\n", path("unpx-only")) +
-		"  npx\n" +
-		fmt.Sprintf("    npx-only      %s\n", path("npx-only")) +
-		fmt.Sprintf("    shared-skill  %s\n", path("shared-skill")) +
-		"\nMissing: in the lock file, not on disk\n" +
-		"  unpx\n" +
-		"    missing-unpx    Source: acme/missing-unpx\n" +
-		"    shared-missing  Source: acme/shared-missing\n" +
-		"  npx\n" +
-		"    missing-npx     Source: acme/missing-npx\n" +
-		"    shared-missing  Source: acme/shared-missing-npx\n" +
-		"\nUntracked: not in a lock file, on disk\n" +
-		fmt.Sprintf("  ponytail  %s\n", path("ponytail"))
-	if got := out.String(); got != want {
-		t.Errorf("output mismatch\n--- got ---\n%s\n--- want ---\n%s", got, want)
-	}
+}
 
-	out.Reset()
-	if code := Main([]string{"list", "--global", "--json"}, &out, &errOut); code != ExitOK {
-		t.Fatalf("json exit = %d, stderr = %q", code, errOut.String())
+func TestListDefinitionCompatibility(t *testing.T) {
+	tests := []struct {
+		name     string
+		files    map[string]string
+		wantName string
+	}{
+		{
+			name:     "BOM before frontmatter",
+			files:    map[string]string{"SKILL.md": "\ufeff---\nname: bom-skill\ndescription: Valid\n---\n"},
+			wantName: "bom-skill",
+		},
+		{
+			name:     "leading blank lines",
+			files:    map[string]string{"SKILL.md": "\n\n---\nname: blank-skill\ndescription: Valid\n---\n"},
+			wantName: "blank-skill",
+		},
+		{
+			name:     "HTML comment before frontmatter",
+			files:    map[string]string{"SKILL.md": "<!-- license -->\n---\nname: comment-skill\ndescription: Valid\n---\n"},
+			wantName: "comment-skill",
+		},
+		{
+			name:     "lowercase skill filename",
+			files:    map[string]string{"skill.md": "---\nname: lowercase-skill\ndescription: Valid\n---\n"},
+			wantName: "lowercase-skill",
+		},
+		{
+			name:     "quoted numeric name is a string",
+			files:    map[string]string{"SKILL.md": "---\nname: \"123\"\ndescription: Valid\n---\n"},
+			wantName: "123",
+		},
+		{
+			name:     "folded description is a string",
+			files:    map[string]string{"SKILL.md": "---\nname: folded-skill\ndescription: >\n  Valid description\n---\n"},
+			wantName: "folded-skill",
+		},
+		{
+			name:  "numeric name rejected",
+			files: map[string]string{"SKILL.md": "---\nname: 123\ndescription: Valid\n---\n"},
+		},
+		{
+			name:  "boolean description rejected",
+			files: map[string]string{"SKILL.md": "---\nname: bool-skill\ndescription: false\n---\n"},
+		},
+		{
+			name:  "collection name rejected",
+			files: map[string]string{"SKILL.md": "---\nname: [one, two]\ndescription: Valid\n---\n"},
+		},
+		{
+			name:  "mapping description rejected",
+			files: map[string]string{"SKILL.md": "---\nname: mapping-skill\ndescription:\n  nested: value\n---\n"},
+		},
 	}
-	var rows []map[string]any
-	if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
-		t.Fatalf("json parse: %v", err)
-	}
-	if len(rows) != 9 {
-		t.Fatalf("row count = %d, want 9", len(rows))
-	}
-	for _, row := range rows {
-		if row["scope"] != "global" {
-			t.Errorf("scope = %v, want global", row["scope"])
-		}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			root := t.TempDir()
+			store := filepath.Join(root, ".agents", "skills", "candidate")
+			if err := os.MkdirAll(store, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			for name, content := range tt.files {
+				if err := os.WriteFile(filepath.Join(store, name), []byte(content), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldWD, err := os.Getwd()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chdir(root); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"list", "--json"}, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if tt.wantName == "" {
+				if len(rows) != 0 {
+					t.Errorf("rows = %s, want invalid skill ignored", out.String())
+				}
+				return
+			}
+			if len(rows) != 1 || rows[0]["name"] != tt.wantName {
+				t.Errorf("rows = %s, want %q", out.String(), tt.wantName)
+			}
+		})
 	}
 }
