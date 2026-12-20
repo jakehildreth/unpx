@@ -25,6 +25,12 @@ The proposed scope, origin, content action, and ownership change for each select
 **Adoption Result**:
 The recorded outcome for one selected **Adoption Candidate**, including its content action, ownership result, and adopted, skipped, or failed status.
 
+**Content Action**:
+The canonical-content decision in an **Adoption Plan**: `exact`, `replace`, `preserve`, `unchanged`, or null when unresolved.
+
+**Replacement Backup**:
+The deterministic sibling backup of canonical content retained during remote replacement. Retry restores an interrupted backup before further mutation and deletes it only after final lock and content verification.
+
 **Ownership Result**:
 The state of unpx and npx ownership after an **Adoption** attempt, including whether recovery restored the prior state or left a **Dual-Tracked Skill**.
 

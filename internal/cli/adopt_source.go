@@ -13,16 +13,20 @@ import (
 	"unpx/internal/source"
 )
 
-func validateAdoptAssignments(opts *adoptOptions, selected []*adoptCandidate) (map[string]string, map[string]string, *adoptError) {
+func validateAdoptAssignments(opts *adoptOptions, selected []*adoptCandidate) (map[string]string, map[string]string, map[string]string, *adoptError) {
 	sources, err := validateAdoptAssignmentMap("--source", opts.sources, selected)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	paths, err := validateAdoptAssignmentMap("--path", opts.paths, selected)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	return sources, paths, nil
+	contents, err := validateAdoptAssignmentMap("--content", opts.contents, selected)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return sources, paths, contents, nil
 }
 
 func validateAdoptAssignmentMap(flag string, values map[string]string, selected []*adoptCandidate) (map[string]string, *adoptError) {
@@ -50,14 +54,19 @@ func validateAdoptAssignmentMap(flag string, values map[string]string, selected 
 		if _, duplicate := result[candidate.Selector()]; duplicate {
 			return nil, adoptUsage("duplicate-input-key", fmt.Sprintf("duplicate %s assignment for %q", flag, key), nil)
 		}
-		if flag == "--source" {
+		switch flag {
+		case "--content":
+			if value != "replace" && value != "preserve" {
+				return nil, adoptUsage("invalid-assignment", fmt.Sprintf("invalid --content assignment %q; use <skill>=<replace|preserve>", key+"="+value), nil)
+			}
+		case "--source":
 			parsed, err := source.Parse(value, source.Options{})
 			if err != nil || parsed.Type != source.TypeGitHub || parsed.Ref != "" || parsed.SkillFilter != "" || parsed.Subpath != "" ||
 				strings.Contains(value, "://") || strings.Count(value, "/") != 1 || githubOwnerRepo(parsed.URL) == "" {
 				return nil, adoptUsage("invalid-assignment", fmt.Sprintf("invalid --source assignment %q; use <skill>=<owner/repo>", key+"="+value), nil)
 			}
 			value = githubOwnerRepo(parsed.URL)
-		} else {
+		default:
 			clean := filepath.Clean(filepath.FromSlash(value))
 			if filepath.IsAbs(filepath.FromSlash(value)) || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
 				return nil, adoptUsage("invalid-assignment", fmt.Sprintf("invalid --path assignment %q; use <skill>=<repo/path>", key+"="+value), nil)
@@ -87,6 +96,8 @@ type adoptResolution struct {
 	SourceURL string
 	Path      string
 	Hash      string
+	LocalHash string
+	Action    string
 	Skip      bool
 }
 
@@ -188,7 +199,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 			}
 			return adoptResolution{}, adoptPathRequired(candidate, manualSource)
 		}
-		return adoptResolution{}, adoptContentRequired(candidate, paths[0])
+		return adoptContentDecision(candidate, paths[0], localHash)
 	}
 	if interactive {
 		return resolveAdoptInteractiveSources(candidate, sources, localHash, pathFilter, fetchOpts, picker)
@@ -198,7 +209,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 	}
 	if pathFilter != "" && len(failures) == 0 {
 		if len(paths) == 1 {
-			return adoptResolution{}, adoptContentRequired(candidate, paths[0])
+			return adoptContentDecision(candidate, paths[0], localHash)
 		}
 		if len(paths) > 1 && len(representedSources) == 1 {
 			return adoptResolution{}, adoptSourceAmbiguous(candidate, paths[0].Source, pathFilter)
@@ -211,7 +222,7 @@ func resolveAdoptUntracked(candidate *adoptCandidate, fetchOpts fetch.Options, s
 		return adoptResolution{}, adoptPathRequired(candidate, sources[0].Source)
 	}
 	if len(paths) == 1 {
-		return adoptResolution{}, adoptContentRequired(candidate, paths[0])
+		return adoptContentDecision(candidate, paths[0], localHash)
 	}
 	if pathFilter != "" {
 		return adoptResolution{}, adoptPathNotFound(candidate, sources[0].Source, pathFilter)
@@ -362,7 +373,7 @@ func resolveAdoptInteractivePaths(candidate *adoptCandidate, remote *adoptRemote
 		return matches[0], nil
 	}
 	if len(paths) == 1 {
-		return adoptResolution{}, adoptContentRequired(candidate, paths[0])
+		return adoptContentDecision(candidate, paths[0], localHash)
 	}
 	if pathFilter != "" {
 		return adoptResolution{}, adoptSourceAmbiguous(candidate, remote.Source, pathFilter)
@@ -387,7 +398,7 @@ func resolveAdoptInteractivePaths(candidate *adoptCandidate, remote *adoptRemote
 			if path.Hash == localHash {
 				return path, nil
 			}
-			return adoptResolution{}, adoptContentRequired(candidate, path)
+			return adoptContentDecision(candidate, path, localHash)
 		}
 	}
 	return adoptResolution{}, adoptPathRequired(candidate, remote.Source)
@@ -542,6 +553,11 @@ func adoptPathRequired(candidate *adoptCandidate, sourceName string) *adoptError
 		Message: fmt.Sprintf("repository path required for %q; use --path <skill>=<repo/path>", candidate.Selector()),
 		Details: adoptSourceDetails(lock.Entry{Source: sourceName}),
 	}
+}
+
+func adoptContentDecision(candidate *adoptCandidate, resolution adoptResolution, localHash string) (adoptResolution, *adoptError) {
+	resolution.LocalHash = localHash
+	return resolution, adoptContentRequired(candidate, resolution)
 }
 
 func adoptContentRequired(candidate *adoptCandidate, resolution adoptResolution) *adoptError {

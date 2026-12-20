@@ -24,14 +24,15 @@ import (
 )
 
 type adoptOptions struct {
-	global  bool
-	project bool
-	yes     bool
-	all     bool
-	json    bool
-	skills  []string
-	sources map[string]string
-	paths   map[string]string
+	global   bool
+	project  bool
+	yes      bool
+	all      bool
+	json     bool
+	skills   []string
+	sources  map[string]string
+	paths    map[string]string
+	contents map[string]string
 }
 
 type adoptError struct {
@@ -105,6 +106,8 @@ type adoptPrepared struct {
 	candidate     *adoptCandidate
 	entry         lock.Entry
 	canonicalHash string
+	resolution    adoptResolution
+	fetchOpts     fetch.Options
 }
 
 type adoptPicker interface {
@@ -148,7 +151,7 @@ func adoptUsage(code, message string, details map[string]any) *adoptError {
 }
 
 func parseAdoptArgs(argv []string) (*adoptOptions, *adoptError) {
-	opts := &adoptOptions{sources: map[string]string{}, paths: map[string]string{}}
+	opts := &adoptOptions{sources: map[string]string{}, paths: map[string]string{}, contents: map[string]string{}}
 	for i := 0; i < len(argv); i++ {
 		arg := argv[i]
 		switch arg {
@@ -162,7 +165,7 @@ func parseAdoptArgs(argv []string) (*adoptOptions, *adoptError) {
 			opts.all = true
 		case "--json":
 			opts.json = true
-		case "--source", "--path":
+		case "--source", "--path", "--content":
 			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "-") {
 				return nil, adoptUsage("missing-flag-value", fmt.Sprintf("%s requires a value", arg), nil)
 			}
@@ -171,7 +174,7 @@ func parseAdoptArgs(argv []string) (*adoptOptions, *adoptError) {
 				return nil, err
 			}
 		default:
-			if strings.HasPrefix(arg, "--source=") || strings.HasPrefix(arg, "--path=") {
+			if strings.HasPrefix(arg, "--source=") || strings.HasPrefix(arg, "--path=") || strings.HasPrefix(arg, "--content=") {
 				flag, value, _ := strings.Cut(arg, "=")
 				if value == "" {
 					return nil, adoptUsage("missing-flag-value", fmt.Sprintf("%s requires a value", flag), nil)
@@ -200,6 +203,10 @@ func addAdoptAssignment(opts *adoptOptions, flag, input string) *adoptError {
 	if flag == "--path" {
 		expected = "<repo/path>"
 		values = opts.paths
+	}
+	if flag == "--content" {
+		expected = "<replace|preserve>"
+		values = opts.contents
 	}
 	if !ok || key == "" || value == "" {
 		return adoptUsage("invalid-assignment", fmt.Sprintf("invalid %s assignment %q; use <skill>=%s", flag, input, expected), nil)
@@ -253,6 +260,10 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 		return finishAdoptEmpty(opts.json, out)
 	}
 
+	if err := recoverAdoptContentBackups(opts.global, opts.project); err != nil {
+		return finishAdoptRuntime(opts.json, &adoptError{Code: "content-rollback-failed", Message: fmt.Sprintf("failed to restore canonical content for %q: %v", "adoption retry", err), Details: map[string]any{}}, out, errOut)
+	}
+
 	candidates, err := discoverAdoptCandidates(scopes)
 	if err != nil {
 		return finishAdoptRuntime(opts.json, &adoptError{Code: "lock-read-failed", Message: err.Error(), Details: map[string]any{}}, out, errOut)
@@ -264,14 +275,30 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 	if cancelled || len(selected) == 0 {
 		return finishAdoptEmpty(opts.json, out)
 	}
-	sourceAssignments, pathAssignments, inputErr := validateAdoptAssignments(opts, selected)
+	sourceAssignments, pathAssignments, contentAssignments, inputErr := validateAdoptAssignments(opts, selected)
 	if inputErr != nil {
 		return finishAdoptUsage(opts.json, inputErr, out, errOut)
 	}
 
 	prepared := make(map[string]adoptPrepared)
 	for _, candidate := range selected {
-		prepareAdoptCandidate(candidate, envelope, prepared, fetchOpts, sourceAssignments, pathAssignments, interactive, picker)
+		prepareAdoptCandidate(candidate, envelope, prepared, fetchOpts, sourceAssignments, pathAssignments, contentAssignments, interactive, picker)
+	}
+	for _, candidate := range selected {
+		if candidate.Origin != "untracked" {
+			continue
+		}
+		item, actionable := prepared[candidate.Selector()]
+		if !actionable || item.resolution.Action != "" {
+			continue
+		}
+		key := candidate.Name
+		if _, ok := opts.contents[key]; !ok {
+			key = candidate.Selector()
+		}
+		if _, assigned := opts.contents[key]; assigned {
+			return finishAdoptUsage(opts.json, adoptUsage("inapplicable-input-key", fmt.Sprintf("--content is not applicable to %q", key), nil), out, errOut)
+		}
 	}
 	if !opts.json && len(envelope.Plan) > 0 {
 		printAdoptPlan(out, envelope.Plan)
@@ -703,7 +730,7 @@ func matchAdoptSelector(input string, candidates []*adoptCandidate) ([]*adoptCan
 	return matches, nil
 }
 
-func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, prepared map[string]adoptPrepared, fetchOpts fetch.Options, sourceAssignments, pathAssignments map[string]string, interactive bool, picker adoptPicker) {
+func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, prepared map[string]adoptPrepared, fetchOpts fetch.Options, sourceAssignments, pathAssignments, contentAssignments map[string]string, interactive bool, picker adoptPicker) {
 	base := adoptPlanEntry{Selector: candidate.Selector(), Name: candidate.Name, Scope: candidate.Scope, Origin: candidate.Origin}
 	result := adoptResult{adoptPlanEntry: base}
 	if candidate.Origin == "unpx" {
@@ -736,6 +763,9 @@ func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, p
 	}
 	if candidate.Origin == "untracked" {
 		resolution, adoptErr := resolveAdoptUntracked(candidate, fetchOpts, sourceAssignments, pathAssignments, interactive, picker)
+		if adoptErr != nil && adoptErr.Code == "content-required" {
+			resolution, adoptErr = chooseAdoptContent(candidate, resolution, contentAssignments[candidate.Selector()], interactive, picker)
+		}
 		if adoptErr != nil {
 			if sourceName, ok := adoptErr.Details["source"].(string); ok && sourceName != "" {
 				base.Source = new(sourceName)
@@ -769,13 +799,25 @@ func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, p
 			envelope.Results = append(envelope.Results, result)
 			return
 		}
+		action := resolution.Action
+		if action == "" {
+			action = "exact"
+		}
+		localHash := resolution.LocalHash
+		if localHash == "" {
+			localHash = resolution.Hash
+		}
+		computedHash := resolution.Hash
+		if action == "preserve" {
+			computedHash = localHash
+		}
 		base.Source = new(resolution.Source)
 		base.Path = new(resolution.Path)
-		base.ContentAction = new("exact")
+		base.ContentAction = new(action)
 		base.OwnershipAction = new("record")
 		entry := lock.Entry{
 			Source: resolution.Source, SourceURL: resolution.SourceURL, SourceType: string(source.TypeGitHub),
-			SkillPath: resolution.Path, ComputedHash: resolution.Hash, RemoteHash: resolution.Hash,
+			SkillPath: resolution.Path, ComputedHash: computedHash, RemoteHash: resolution.Hash,
 			Agents: agents, AgentHashes: agentHashes, Mode: lock.ModeSymlink,
 		}
 		if len(agentHashes) > 0 {
@@ -783,7 +825,7 @@ func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, p
 		} else if len(agents) > 0 {
 			entry.Mode = lock.ModeSymlink
 		}
-		prepared[candidate.Selector()] = adoptPrepared{candidate: candidate, entry: entry, canonicalHash: resolution.Hash}
+		prepared[candidate.Selector()] = adoptPrepared{candidate: candidate, entry: entry, canonicalHash: localHash, resolution: resolution, fetchOpts: fetchOpts}
 		result.adoptPlanEntry = base
 		envelope.Plan = append(envelope.Plan, base)
 		envelope.Results = append(envelope.Results, result)
@@ -821,6 +863,27 @@ func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, p
 	result.adoptPlanEntry = base
 	envelope.Plan = append(envelope.Plan, base)
 	envelope.Results = append(envelope.Results, result)
+}
+
+func chooseAdoptContent(candidate *adoptCandidate, resolution adoptResolution, decision string, interactive bool, picker adoptPicker) (adoptResolution, *adoptError) {
+	if decision == "" && interactive {
+		choice, err := picker.Select("content resolution for "+candidate.Selector(), []prompt.Option{
+			{Value: "replace", Label: "replace with remote content"},
+			{Value: "preserve", Label: "preserve local content"},
+		})
+		if errors.Is(err, prompt.ErrCancelled) {
+			return adoptResolution{Skip: true}, nil
+		}
+		if err != nil {
+			return adoptResolution{}, &adoptError{Code: "interaction-failed", Message: err.Error(), Details: adoptSourceDetails(lock.Entry{Source: resolution.Source, SkillPath: resolution.Path})}
+		}
+		decision = choice
+	}
+	if decision != "replace" && decision != "preserve" {
+		return resolution, adoptContentRequired(candidate, resolution)
+	}
+	resolution.Action = decision
+	return resolution, nil
 }
 
 func buildAdoptedEntry(candidate *adoptCandidate, fetchOpts fetch.Options) (lock.Entry, *adoptError) {
@@ -1117,6 +1180,20 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: canonical content changed during adoption", candidate.Selector()), "unchanged", nil)
 		return
 	}
+	var replacement *adoptReplacement
+	if item.resolution.Action == "replace" {
+		var adoptErr *adoptError
+		replacement, adoptErr = applyAdoptReplacement(candidate, item.resolution, item.fetchOpts)
+		if adoptErr != nil {
+			if len(adoptErr.Details) == 0 {
+				adoptErr.Details = adoptSourceDetails(lock.Entry{Source: item.resolution.Source, SkillPath: item.resolution.Path})
+			}
+			result.Status = "failed"
+			result.OwnershipResult = new("unchanged")
+			result.Error = adoptErr
+			return
+		}
+	}
 	unpxLock.Skills[candidate.Name] = item.entry
 	if err := adoptLockWrites.unpx(unpxPath, unpxLock); err != nil {
 		observed, readErr := lock.Read(unpxPath)
@@ -1125,14 +1202,77 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 			return
 		}
 		if _, recorded := observed.Skills[candidate.Name]; recorded {
-			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: unpx write returned an error after recording", candidate.Selector()), "recorded", nil)
+			if rollbackErr := rollbackAdoptedUntracked(candidate, unpxPath, observed, replacement, item.resolution); rollbackErr != nil {
+				ownership := "rolled-back"
+				if rollbackErr.Code == "ownership-rollback-failed" {
+					ownership = "recorded"
+				}
+				result.Status = "failed"
+				result.OwnershipResult = new(ownership)
+				result.Error = rollbackErr
+				return
+			}
+			failAdopt(result, "lock-write-failed", fmt.Sprintf("failed to write unpx lock for %q: %v", candidate.Selector(), err), "rolled-back", nil)
 			return
+		}
+		if replacement != nil {
+			if rollbackErr := replacement.rollback(candidate, item.resolution); rollbackErr != nil {
+				result.Status = "failed"
+				result.OwnershipResult = new("unchanged")
+				result.Error = rollbackErr
+				return
+			}
 		}
 		failAdopt(result, "lock-write-failed", fmt.Sprintf("failed to write unpx lock for %q: %v", candidate.Selector(), err), "unchanged", nil)
 		return
 	}
+	observed, err := lock.Read(unpxPath)
+	if err != nil {
+		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: %v", candidate.Selector(), err), "unknown", nil)
+		return
+	}
+	if _, recorded := observed.Skills[candidate.Name]; !recorded {
+		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: unpx record is missing after write", candidate.Selector()), "unknown", nil)
+		return
+	}
+	if replacement != nil {
+		canonicalHash, hashErr := computeHash(replacement.metadata.CanonicalPath)
+		if hashErr != nil || canonicalHash != item.entry.ComputedHash {
+			if rollbackErr := rollbackAdoptedUntracked(candidate, unpxPath, observed, replacement, item.resolution); rollbackErr != nil {
+				ownership := "rolled-back"
+				if rollbackErr.Code == "ownership-rollback-failed" {
+					ownership = "recorded"
+				}
+				result.Status = "failed"
+				result.OwnershipResult = new(ownership)
+				result.Error = rollbackErr
+				return
+			}
+			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: canonical content does not match the adopted baseline", candidate.Selector()), "rolled-back", nil)
+			return
+		}
+		if err := replacement.cleanup(); err != nil {
+			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: backup cleanup failed: %v", candidate.Selector(), err), "recorded", nil)
+			return
+		}
+	}
 	result.Status = "adopted"
 	result.OwnershipResult = new("recorded")
+}
+
+func rollbackAdoptedUntracked(candidate *adoptCandidate, unpxPath string, observed *lock.File, replacement *adoptReplacement, resolution adoptResolution) *adoptError {
+	delete(observed.Skills, candidate.Name)
+	if err := adoptLockWrites.unpx(unpxPath, observed); err != nil {
+		return &adoptError{
+			Code:    "ownership-rollback-failed",
+			Message: fmt.Sprintf("ownership rollback failed for %q: %v", candidate.Selector(), err),
+			Details: map[string]any{"operation": "rollback unpx lock", "inconsistencies": []adoptInconsistency{{Code: "unpx-record", Message: "unpx ownership record remains"}}},
+		}
+	}
+	if replacement != nil {
+		return replacement.rollback(candidate, resolution)
+	}
+	return nil
 }
 
 func executeAdopt(item adoptPrepared, result *adoptResult) {

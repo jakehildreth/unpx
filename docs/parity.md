@@ -216,6 +216,7 @@ Behavior notes:
 | `--all` | implemented | selects every actionable discovered candidate; mutually exclusive with names |
 | `--source <skill>=<owner/repo>` | implemented | repeatable manual GitHub source or residual-source decision; qualified keys required for same-named candidates |
 | `--path <skill>=<repo/path>` | implemented | repeatable repository-path decision; qualified keys required for same-named candidates |
+| `--content <skill>=<replace\|preserve>` | implemented | repeatable remote-mismatch decision; qualified keys required for same-named candidates; never supplied by `-y` |
 | `-y` / `--yes` | implemented | supplies only final confirmation outside an interactive terminal |
 | `--json` | implemented | one version-1 `adopt` envelope for success, usage errors, and runtime failures |
 
@@ -225,9 +226,10 @@ Behavior notes:
   the same flow. Discovery preserves physical `(scope, origin, installed
   name)` identity for npx and canonical untracked candidates.
 - Interactive runs provide scope choice, multi-select, source/path decisions
-  for residual ambiguity, manual GitHub input, a labeled plan, and final
-  confirmation. Noninteractive runs require explicit selection, scope, and
-  `-y`; keyed source/path inputs resolve residual ambiguity. Cancellation,
+  for residual ambiguity, manual GitHub input, replace/preserve content
+  decisions, a labeled plan, and final confirmation. Noninteractive runs
+  require explicit selection, scope, and `-y`; keyed source/path/content
+  inputs resolve residual ambiguity. Cancellation,
   declining, interactive source skips, and no-candidate runs make no changes.
 - Untracked source resolution filters fuzzy skills.sh results to byte-exact
   display names, fetches every viable GitHub candidate at current `HEAD`,
@@ -235,8 +237,12 @@ Behavior notes:
   hashes. Exactly one match with no unresolved alternate adopts automatically.
   A lone name hit, catalog order, install count, and popularity never select a
   source. Exact-content adoption records equal baselines without changing
-  canonical bytes. Remote mismatches fail `content-required` until an explicit
-  content decision is supplied.
+  canonical bytes. Remote mismatches require an explicit replace/preserve
+  decision. Replacement stages a complete tree, retains a deterministic
+  backup, and applies canonical content before recording ownership. Preserve
+  records distinct local and observed-remote baselines. Interrupted backups,
+  dual tracking, rollback failures, and final verification are recoverable on
+  retry. Agent-specific installations are never rewritten.
 - Npx adoption validates canonical content, writes the unpx record first,
   then removes only the selected npx record with an upstream-compatible
   mutex and raw-preserving writer. Unrelated records and unknown fields
