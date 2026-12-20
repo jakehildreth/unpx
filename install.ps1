@@ -139,10 +139,20 @@ try {
     # user PATH.
     if (-not $BinDirOverride -and -not $env:UNPX_BIN_DIR) {
         if ($TargetOS -eq 'windows') {
-            $UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            # Tests redirect persistent user-PATH I/O to a file so child
+            # processes never mutate the developer's Windows environment.
+            $UserPath = if ($env:UNPX_TEST_USER_PATH_FILE) {
+                if (Test-Path $env:UNPX_TEST_USER_PATH_FILE) { [IO.File]::ReadAllText($env:UNPX_TEST_USER_PATH_FILE) }
+            } else {
+                [Environment]::GetEnvironmentVariable('Path', 'User')
+            }
             if (-not ($UserPath -and ($UserPath -split [regex]::Escape(';')) -contains $BinDir)) {
                 $NewUserPath = if ($UserPath) { "$UserPath;$BinDir" } else { $BinDir }
-                [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
+                if ($env:UNPX_TEST_USER_PATH_FILE) {
+                    [IO.File]::WriteAllText($env:UNPX_TEST_USER_PATH_FILE, $NewUserPath)
+                } else {
+                    [Environment]::SetEnvironmentVariable('Path', $NewUserPath, 'User')
+                }
                 Write-Host "added $BinDir to the user PATH (new terminals pick it up)"
             }
         } else {

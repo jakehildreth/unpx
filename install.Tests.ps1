@@ -67,6 +67,10 @@ BeforeAll {
             Optional UNPX_BIN_DIR value for environment-override coverage.
         .PARAMETER InstallerPath
             Installer entry point to invoke. Defaults to the local-release copy.
+        .PARAMETER UserPathFile
+            Optional file-backed Windows user PATH store.
+        .PARAMETER ScratchDirectory
+            Optional disposable directory to reuse for repeated installs in one test.
         .EXAMPLE
             Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $bin
             Runs a Linux AMD64 installation into a disposable override directory.
@@ -91,14 +95,20 @@ BeforeAll {
             [string]$BinDirEnvironment,
 
             [Parameter()]
-            [string]$InstallerPath = $Script:LocalScript
+            [string]$InstallerPath = $Script:LocalScript,
+
+            [Parameter()]
+            [string]$UserPathFile,
+
+            [Parameter()]
+            [string]$ScratchDirectory
         )
 
-        $scratch = Join-Path $TestDrive ("child-" + [Guid]::NewGuid().ToString('N'))
+        $scratch = if ($ScratchDirectory) { $ScratchDirectory } else { Join-Path $TestDrive ("child-" + [Guid]::NewGuid().ToString('N')) }
         $homeDirectory = Join-Path $scratch 'home'
         $userProfile = Join-Path $scratch 'user-profile'
         $localAppData = Join-Path $scratch 'local-app-data'
-        New-Item -ItemType Directory -Path $homeDirectory, $userProfile, $localAppData | Out-Null
+        New-Item -ItemType Directory -Force -Path $homeDirectory, $userProfile, $localAppData | Out-Null
 
         $startInfo = [System.Diagnostics.ProcessStartInfo]::new()
         $startInfo.FileName = $Script:PowerShellPath
@@ -110,8 +120,12 @@ BeforeAll {
         $startInfo.EnvironmentVariables['USERPROFILE'] = $userProfile
         $startInfo.EnvironmentVariables['LOCALAPPDATA'] = $localAppData
         $startInfo.EnvironmentVariables.Remove('UNPX_BIN_DIR')
+        $startInfo.EnvironmentVariables.Remove('UNPX_TEST_USER_PATH_FILE')
         if ($BinDirEnvironment) {
             $startInfo.EnvironmentVariables['UNPX_BIN_DIR'] = $BinDirEnvironment
+        }
+        if ($UserPathFile) {
+            $startInfo.EnvironmentVariables['UNPX_TEST_USER_PATH_FILE'] = $UserPathFile
         }
 
         $arguments = @(
@@ -277,6 +291,71 @@ Describe 'install.ps1' {
             $result.ExitCode | Should -Not -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             $result.StdErr | Should -Match 'SHA-256 mismatch'
             Test-Path (Join-Path $bin 'unpx') | Should -BeFalse
+        }
+    }
+
+    Context 'file-backed Windows user PATH' {
+        It 'installs the default binary and appends to an existing PATH store' {
+            $userPathFile = Join-Path $TestDrive 'user-path.txt'
+            $existingPath = 'C:\existing\bin;D:\tools'
+            [IO.File]::WriteAllText($userPathFile, $existingPath)
+
+            $result = Invoke-InstallerChild -TargetOS windows -TargetArch amd64 -UserPathFile $userPathFile
+
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
+            $defaultBin = Join-Path $result.LocalAppData 'Programs\unpx'
+            Test-Path (Join-Path $defaultBin 'unpx.exe') | Should -BeTrue
+            [IO.File]::ReadAllText($userPathFile) | Should -Be "$existingPath;$defaultBin"
+        }
+
+        It 'does not duplicate the default directory on repeated installs' {
+            $userPathFile = Join-Path $TestDrive 'repeat-user-path.txt'
+            $first = Invoke-InstallerChild -TargetOS windows -TargetArch amd64 -UserPathFile $userPathFile
+            $first.ExitCode | Should -Be 0 -Because "stdout:`n$($first.StdOut)`nstderr:`n$($first.StdErr)"
+
+            $second = Invoke-InstallerChild -TargetOS windows -TargetArch amd64 -UserPathFile $userPathFile -ScratchDirectory $first.Scratch
+
+            $second.ExitCode | Should -Be 0 -Because "stdout:`n$($second.StdOut)`nstderr:`n$($second.StdErr)"
+            $defaultBin = Join-Path $first.LocalAppData 'Programs\unpx'
+            [IO.File]::ReadAllText($userPathFile) | Should -Be $defaultBin
+        }
+
+        It 'does not persist <Name> to either PATH store or a shell profile' -ForEach @(
+            @{ Name = 'BinDirOverride'; UseEnvironment = $false }
+            @{ Name = 'UNPX_BIN_DIR'; UseEnvironment = $true }
+        ) {
+            $userPathFile = Join-Path $TestDrive "override-$Name.txt"
+            $existingPath = 'C:\existing\bin'
+            [IO.File]::WriteAllText($userPathFile, $existingPath)
+            $realUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+            $bin = Join-Path $TestDrive "override-$Name"
+            $installerArgs = @{
+                TargetOS = 'windows'
+                TargetArch = 'amd64'
+                UserPathFile = $userPathFile
+            }
+            if ($UseEnvironment) { $installerArgs.BinDirEnvironment = $bin } else { $installerArgs.BinDirOverride = $bin }
+
+            $result = Invoke-InstallerChild @installerArgs
+
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
+            Test-Path (Join-Path $bin 'unpx.exe') | Should -BeTrue
+            [IO.File]::ReadAllText($userPathFile) | Should -Be $existingPath
+            [Environment]::GetEnvironmentVariable('Path', 'User') | Should -Be $realUserPath
+            foreach ($profileName in '.zprofile', '.bash_profile', '.bashrc', '.profile') {
+                Test-Path (Join-Path $result.Home $profileName) | Should -BeFalse
+            }
+        }
+
+        It 'ignores the PATH store outside the Windows persistence branch' {
+            $userPathFile = Join-Path $TestDrive 'non-windows-user-path.txt'
+            $existingPath = 'C:\existing\bin'
+            [IO.File]::WriteAllText($userPathFile, $existingPath)
+
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -UserPathFile $userPathFile
+
+            $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
+            [IO.File]::ReadAllText($userPathFile) | Should -Be $existingPath
         }
     }
 
