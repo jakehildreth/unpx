@@ -6,6 +6,109 @@
 # off-Windows.
 
 BeforeAll {
+    function Get-RealUserState {
+        <#
+        .SYNOPSIS
+            Captures read-only fingerprints of real user state protected by the suite.
+        .PARAMETER HomeDirectory
+            Base home directory containing the shell profiles to fingerprint.
+        .PARAMETER DefaultInstallPath
+            Optional installation path override for synthetic guard tests.
+        .OUTPUTS
+            PSCustomObject containing profile, default-installation, and user-PATH state.
+        #>
+        [CmdletBinding()]
+        [OutputType([PSCustomObject])]
+        param(
+            [Parameter()]
+            [string]$HomeDirectory = $HOME,
+
+            [Parameter()]
+            [string]$DefaultInstallPath
+        )
+
+        $profiles = @(
+            foreach ($profileName in '.zprofile', '.bash_profile', '.bashrc', '.profile') {
+                $profilePath = Join-Path $HomeDirectory $profileName
+                $profileExists = Test-Path -LiteralPath $profilePath -PathType Leaf -ErrorAction Stop
+                [PSCustomObject]@{
+                    Path = $profilePath
+                    Exists = $profileExists
+                    Hash = if ($profileExists) { (Get-FileHash -LiteralPath $profilePath -Algorithm SHA256 -ErrorAction Stop).Hash } else { $null }
+                }
+            }
+        )
+
+        $defaultPath = if ($DefaultInstallPath) { $DefaultInstallPath } elseif ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'Programs\unpx' } else { Join-Path $HomeDirectory '.local/bin' }
+        $defaultExists = Test-Path -LiteralPath $defaultPath -ErrorAction Stop
+        $defaultEntries = @()
+        if ($defaultExists) {
+            $root = (Resolve-Path -LiteralPath $defaultPath -ErrorAction Stop).Path
+            $defaultEntries = @(
+                Get-ChildItem -LiteralPath $root -Recurse -Force -ErrorAction Stop |
+                    Sort-Object FullName |
+                    ForEach-Object {
+                        $relativePath = $_.FullName.Substring($root.Length).TrimStart([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+                        [PSCustomObject]@{
+                            Path = $relativePath
+                            IsDirectory = $_.PSIsContainer
+                            Hash = if (-not $_.PSIsContainer) { (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256 -ErrorAction Stop).Hash } else { $null }
+                        }
+                    }
+            )
+        }
+
+        [PSCustomObject]@{
+            Profiles = $profiles
+            DefaultInstall = [PSCustomObject]@{
+                Path = $defaultPath
+                Exists = $defaultExists
+                Entries = $defaultEntries
+            }
+            UserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
+        }
+    }
+
+    function Assert-RealUserStateUnchanged {
+        <#
+        .SYNOPSIS
+            Fails loudly when a real user-state fingerprint changes.
+        .PARAMETER Before
+            State captured before installer activity.
+        .PARAMETER After
+            State captured after installer activity.
+        #>
+        [CmdletBinding()]
+        param(
+            [Parameter(Mandatory)]
+            [PSCustomObject]$Before,
+
+            [Parameter(Mandatory)]
+            [PSCustomObject]$After
+        )
+
+        $changes = @()
+        for ($index = 0; $index -lt $Before.Profiles.Count; $index++) {
+            $beforeProfile = $Before.Profiles[$index]
+            $afterProfile = $After.Profiles[$index]
+            if ($beforeProfile.Exists -ne $afterProfile.Exists -or $beforeProfile.Hash -cne $afterProfile.Hash) {
+                $changes += "shell profile $($beforeProfile.Path)"
+            }
+        }
+        $beforeInstall = $Before.DefaultInstall | ConvertTo-Json -Depth 6 -Compress
+        $afterInstall = $After.DefaultInstall | ConvertTo-Json -Depth 6 -Compress
+        if ($beforeInstall -cne $afterInstall) {
+            $changes += "default installation $($Before.DefaultInstall.Path)"
+        }
+        if ($Before.UserPath -cne $After.UserPath) {
+            $changes += 'real user PATH'
+        }
+        if ($changes.Count) {
+            throw "Real user-state guard failed: $($changes -join ', ') changed during installer tests."
+        }
+    }
+
+    $Script:RealUserStateBefore = Get-RealUserState
     $Script:Installer = Join-Path $PSScriptRoot 'install.ps1'
 
     # Fake release server: one fixed "binary" per asset plus checksums.txt.
@@ -75,6 +178,8 @@ BeforeAll {
             Removes LOCALAPPDATA to exercise the home-based default install directory.
         .PARAMETER ShellPath
             Optional known shell identity for deterministic profile persistence.
+        .PARAMETER ChildEnvironment
+            Optional additional environment variables for a test wrapper.
         .EXAMPLE
             Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $bin
             Runs a Linux AMD64 installation into a disposable override directory.
@@ -111,7 +216,10 @@ BeforeAll {
             [switch]$RemoveLocalAppData,
 
             [Parameter()]
-            [string]$ShellPath
+            [string]$ShellPath,
+
+            [Parameter()]
+            [hashtable]$ChildEnvironment
         )
 
         $scratch = if ($ScratchDirectory) { $ScratchDirectory } else { Join-Path $TestDrive ("child-" + [Guid]::NewGuid().ToString('N')) }
@@ -142,6 +250,11 @@ BeforeAll {
         }
         if ($UserPathFile) {
             $startInfo.EnvironmentVariables['UNPX_TEST_USER_PATH_FILE'] = $UserPathFile
+        }
+        if ($ChildEnvironment) {
+            foreach ($key in $ChildEnvironment.Keys) {
+                $startInfo.EnvironmentVariables[$key] = [string]$ChildEnvironment[$key]
+            }
         }
 
         $arguments = @(
@@ -185,6 +298,9 @@ BeforeAll {
 
 AfterAll {
     if ($Script:Listener) { $Script:Listener.Stop(); $Script:Listener.Dispose() }
+    if ($Script:RealUserStateBefore) {
+        Assert-RealUserStateUnchanged -Before $Script:RealUserStateBefore -After (Get-RealUserState)
+    }
 }
 
 Describe 'install.ps1' {
@@ -226,6 +342,7 @@ Describe 'install.ps1' {
 
     Context 'install dir defaults' {
         It 'uses disposable LOCALAPPDATA and the file-backed user PATH on Windows' {
+            $realUserState = Get-RealUserState
             $userPathFile = Join-Path $TestDrive 'default-user-path.txt'
             $result = Invoke-InstallerChild -TargetOS windows -TargetArch amd64 -UserPathFile $userPathFile
 
@@ -233,6 +350,7 @@ Describe 'install.ps1' {
             $defaultBin = Join-Path $result.LocalAppData 'Programs\unpx'
             Test-Path (Join-Path $defaultBin 'unpx.exe') | Should -BeTrue
             [IO.File]::ReadAllText($userPathFile) | Should -Be $defaultBin
+            Assert-RealUserStateUnchanged -Before $realUserState -After (Get-RealUserState)
         }
         It 'installs under a disposable home and persists a deterministic shell profile' {
             $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -RemoveLocalAppData -ShellPath '/bin/sh'
@@ -264,6 +382,7 @@ Describe 'install.ps1' {
 
     Context 'checksum verification' {
         It 'fails closed on SHA-256 mismatch' {
+            $realUserState = Get-RealUserState
             # Request a well-formed checksum manifest whose digest for the
             # downloaded asset is deliberately incorrect.
             $mismatchScript = Join-Path $TestDrive 'install-mismatch.ps1'
@@ -280,6 +399,7 @@ Describe 'install.ps1' {
             $result.ExitCode | Should -Not -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             $result.StdErr | Should -Match 'SHA-256 mismatch'
             Test-Path (Join-Path $bin 'unpx') | Should -BeFalse
+            Assert-RealUserStateUnchanged -Before $realUserState -After (Get-RealUserState)
         }
     }
 
@@ -345,6 +465,98 @@ Describe 'install.ps1' {
 
             $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             [IO.File]::ReadAllText($userPathFile) | Should -Be $existingPath
+        }
+    }
+
+    Context 'real user-state guards' {
+        It 'detects case-only changes in protected state strings' {
+            $before = [PSCustomObject]@{
+                Profiles = @([PSCustomObject]@{ Path = 'profile'; Exists = $true; Hash = 'ABC' })
+                DefaultInstall = [PSCustomObject]@{
+                    Path = 'install'
+                    Exists = $true
+                    Entries = @([PSCustomObject]@{ Path = 'unpx'; IsDirectory = $false; Hash = 'DEF' })
+                }
+                UserPath = 'C:\Tools\bin'
+            }
+            $after = [PSCustomObject]@{
+                Profiles = @([PSCustomObject]@{ Path = 'profile'; Exists = $true; Hash = 'abc' })
+                DefaultInstall = [PSCustomObject]@{
+                    Path = 'install'
+                    Exists = $true
+                    Entries = @([PSCustomObject]@{ Path = 'UNPX'; IsDirectory = $false; Hash = 'DEF' })
+                }
+                UserPath = 'C:\Tools\BIN'
+            }
+
+            { Assert-RealUserStateUnchanged -Before $before -After $after } |
+                Should -Throw '*shell profile*default installation*real user PATH*'
+        }
+
+        It 'fails loudly when a profile snapshot cannot be read' {
+            $homeDirectory = Join-Path $TestDrive 'unreadable-profile-home'
+            New-Item -ItemType Directory -Path $homeDirectory | Out-Null
+            [IO.File]::WriteAllText((Join-Path $homeDirectory '.zprofile'), 'profile')
+            Mock Get-FileHash { Write-Error 'simulated profile read failure' }
+
+            { Get-RealUserState -HomeDirectory $homeDirectory -DefaultInstallPath (Join-Path $homeDirectory 'missing-install') } |
+                Should -Throw '*simulated profile read failure*'
+        }
+
+        It 'fails loudly when default installation enumeration fails' {
+            $homeDirectory = Join-Path $TestDrive 'unreadable-install-home'
+            $install = Join-Path $homeDirectory 'install'
+            New-Item -ItemType Directory -Path $install | Out-Null
+            [IO.File]::WriteAllText((Join-Path $install 'unpx'), 'binary')
+            Mock Get-ChildItem { Write-Error 'simulated installation enumeration failure' }
+
+            { Get-RealUserState -HomeDirectory $homeDirectory -DefaultInstallPath $install } |
+                Should -Throw '*simulated installation enumeration failure*'
+        }
+    }
+
+    Context 'child process isolation' {
+        It 'does not leak an installer environment change into a later child or Pester' {
+            $wrapper = Join-Path $TestDrive 'observe-installer.ps1'
+            $wrapperSource = @'
+param(
+    [string]$TargetOS,
+    [string]$TargetArch,
+    [string]$Tag,
+    [string]$BinDirOverride
+)
+$installerArgs = @{
+    TargetOS = $TargetOS
+    TargetArch = $TargetArch
+    Tag = $Tag
+}
+if ($BinDirOverride) { $installerArgs.BinDirOverride = $BinDirOverride }
+$before = $env:Path
+& $env:UNPX_TEST_REAL_INSTALLER @installerArgs
+$observation = [PSCustomObject]@{ Before = $before; After = $env:Path } | ConvertTo-Json -Compress
+[IO.File]::WriteAllText($env:UNPX_TEST_PATH_OBSERVATION, $observation)
+'@
+            Set-Content -LiteralPath $wrapper -Value $wrapperSource
+
+            $firstObservation = Join-Path $TestDrive 'first-path.json'
+            $first = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -RemoveLocalAppData -ShellPath '/bin/sh' -InstallerPath $wrapper -ChildEnvironment @{
+                UNPX_TEST_REAL_INSTALLER = $Script:LocalScript
+                UNPX_TEST_PATH_OBSERVATION = $firstObservation
+            }
+            $first.ExitCode | Should -Be 0 -Because "stdout:`n$($first.StdOut)`nstderr:`n$($first.StdErr)"
+            $firstState = Get-Content -LiteralPath $firstObservation -Raw | ConvertFrom-Json
+            $firstBin = Join-Path $first.Home '.local/bin'
+            ($firstState.After -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Contain $firstBin
+
+            $secondObservation = Join-Path $TestDrive 'second-path.json'
+            $second = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride (Join-Path $TestDrive 'second-bin') -InstallerPath $wrapper -ChildEnvironment @{
+                UNPX_TEST_REAL_INSTALLER = $Script:LocalScript
+                UNPX_TEST_PATH_OBSERVATION = $secondObservation
+            }
+            $second.ExitCode | Should -Be 0 -Because "stdout:`n$($second.StdOut)`nstderr:`n$($second.StdErr)"
+            $secondState = Get-Content -LiteralPath $secondObservation -Raw | ConvertFrom-Json
+            ($secondState.Before -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Not -Contain $firstBin
+            ($env:Path -split [regex]::Escape([IO.Path]::PathSeparator)) | Should -Not -Contain $firstBin
         }
     }
 
