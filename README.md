@@ -55,7 +55,8 @@ unpx skills add owner/repo@skill-name    # pick one skill from a repo
 unpx skills add ./local-skill            # link a local skill folder
 unpx skills add --copy owner/repo        # copy instead of link
 unpx skills adopt pdf -p -y --source pdf=owner/repo --path pdf=skills/pdf
-unpx skills check                        # find and repair broken links
+unpx skills check                        # find drift and repair broken links
+unpx skills update --content pdf=preserve # acknowledge local edits without replacing them
 ```
 
 ## A note on locks

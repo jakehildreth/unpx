@@ -900,17 +900,11 @@ func installOne(root string, fs *fetchedSource, opts *addOptions, targetAgents [
 	// into place so the store folder never exists half-extracted.
 	var staged bool
 	if mode != link.ModeLink {
-		if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		tmp, err := stageSkillForInstall(root, storeDir)
+		if err != nil {
 			return err
 		}
-		tmp, err := os.MkdirTemp(storeDir, ".staging-*")
-		if err != nil {
-			return fmt.Errorf("create staging dir: %w", err)
-		}
 		defer func() { _ = os.RemoveAll(tmp) }() // no-op after a successful rename
-		if err := copyTreeForAdd(root, tmp); err != nil {
-			return fmt.Errorf("stage skill: %w", err)
-		}
 		if err := os.RemoveAll(filepath.Join(storeDir, name)); err != nil {
 			return err
 		}
@@ -1011,6 +1005,39 @@ func sourceURL(src *source.Source) string {
 		return src.URL
 	}
 	return ""
+}
+
+const (
+	stagingMarkerName    = ".unpx-staging"
+	stagingMarkerContent = "unpx:incomplete-staging:v1\n"
+)
+
+// stageSkillForInstall leaves a sibling ownership marker until the copy is
+// complete, outside the skill payload namespace.
+func stageSkillForInstall(root, storeDir string) (string, error) {
+	if err := os.MkdirAll(storeDir, 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp(storeDir, ".staging-*")
+	if err != nil {
+		return "", fmt.Errorf("create staging dir: %w", err)
+	}
+	marker := tmp + stagingMarkerName
+	fail := func(err error) (string, error) {
+		_ = os.RemoveAll(tmp)
+		_ = os.Remove(marker)
+		return "", err
+	}
+	if err := os.WriteFile(marker, []byte(stagingMarkerContent), 0o600); err != nil {
+		return fail(fmt.Errorf("mark staging dir: %w", err))
+	}
+	if err := copyTreeForAdd(root, tmp); err != nil {
+		return fail(fmt.Errorf("stage skill: %w", err))
+	}
+	if err := os.Remove(marker); err != nil {
+		return fail(fmt.Errorf("complete staging dir: %w", err))
+	}
+	return tmp, nil
 }
 
 // copyTreeForAdd copies the skill tree for staging (plain recursive copy;

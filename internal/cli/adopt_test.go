@@ -230,10 +230,14 @@ type fakeAdoptPicker struct {
 	confirmErr    error
 	options       []prompt.Option
 	confirmText   string
+	onSelect      func()
 }
 
 func (f *fakeAdoptPicker) Select(message string, _ []prompt.Option) (string, error) {
 	f.selectCalls = append(f.selectCalls, message)
+	if len(f.selectCalls) == 1 && f.onSelect != nil {
+		f.onSelect()
+	}
 	if message == "adoption scope" {
 		return f.scope, nil
 	}
