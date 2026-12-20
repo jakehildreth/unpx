@@ -2569,7 +2569,7 @@ func TestAdoptInteractiveFilteredEmptyPreservesKnownSourceAndPath(t *testing.T) 
 	candidate := &adoptCandidate{Name: "pdf", Scope: "project", Origin: "untracked", CanonicalPath: canonical, Valid: true}
 	envelope := &adoptEnvelope{Version: 1, Command: "adopt"}
 	prepareAdoptCandidate(candidate, envelope, map[string]adoptPrepared{}, fetch.Options{}, nil,
-		map[string]string{candidate.Selector(): "skills/pdf"}, true, &fakeAdoptPicker{})
+		map[string]string{candidate.Selector(): "skills/pdf"}, nil, true, &fakeAdoptPicker{})
 	if len(envelope.Results) != 1 {
 		t.Fatalf("filtered-empty results = %+v", envelope.Results)
 	}
@@ -2649,7 +2649,7 @@ func TestAdoptInteractiveBlankManualSourcePreservesKeyedPath(t *testing.T) {
 	picker := &fakeAdoptPicker{selectAnswers: []string{"manual"}, inputAnswers: []string{""}}
 	envelope := &adoptEnvelope{Version: 1, Command: "adopt"}
 	prepareAdoptCandidate(candidate, envelope, map[string]adoptPrepared{}, fetch.Options{}, nil,
-		map[string]string{candidate.Selector(): "skills/pdf"}, true, picker)
+		map[string]string{candidate.Selector(): "skills/pdf"}, nil, true, picker)
 	if len(envelope.Results) != 1 {
 		t.Fatalf("blank manual source results = %+v", envelope.Results)
 	}
@@ -2720,6 +2720,565 @@ func TestAdoptUntrackedDistBuildDuplicates(t *testing.T) {
 			}
 			if adopted.Skills["pdf"].SkillPath != path {
 				t.Errorf("explicit %s lock entry = %+v", path, adopted.Skills["pdf"])
+			}
+		})
+	}
+}
+
+func setupAdoptContentMismatchProject(t *testing.T) (string, string, string) {
+	t.Helper()
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	const localMD = "---\nname: pdf\ndescription: Local\n---\n"
+	const remoteMD = "---\nname: pdf\ndescription: Remote\n---\n"
+	canonical := writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", localMD)
+	agentDir, err := agentSkillsDir("claude-code", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentCopy := writeAdoptSkill(t, agentDir, "pdf", "---\nname: pdf\ndescription: Agent\n---\n")
+	payload := tarGzForAdd(t, "repo-main", map[string]string{"skills/pdf/SKILL.md": remoteMD})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			_, _ = w.Write([]byte(`{"skills":[{"id":"one","name":"pdf","source":"owner/repo"}]}`))
+		case "/owner/repo/tar.gz/HEAD":
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(server.Close)
+	t.Cleanup(stubFindAPI(t, server.URL))
+	t.Cleanup(stubFetchClient(server))
+	return project, canonical, agentCopy
+}
+
+func TestAdoptUntrackedPreserveContentMismatch(t *testing.T) {
+	project, canonical, agentCopy := setupAdoptContentMismatchProject(t)
+	localBefore, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentBefore, err := os.ReadFile(filepath.Join(agentCopy, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=preserve"}
+	if code := Main(args, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Plan) != 1 || envelope.Plan[0].ContentAction == nil || *envelope.Plan[0].ContentAction != "preserve" ||
+		len(envelope.Results) != 1 || envelope.Results[0].Status != "adopted" {
+		t.Errorf("preserve envelope = %+v", envelope)
+	}
+	localAfter, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentAfter, err := os.ReadFile(filepath.Join(agentCopy, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(localAfter, localBefore) || !bytes.Equal(agentAfter, agentBefore) {
+		t.Error("preserve changed canonical or agent-specific content")
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	localHash, err := computeHash(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := adopted.Skills["pdf"]
+	if entry.ComputedHash != localHash || entry.RemoteHash == "" || entry.RemoteHash == localHash {
+		t.Errorf("preserve baselines = %+v, local %q", entry, localHash)
+	}
+}
+
+func TestAdoptUntrackedReplaceContentMismatch(t *testing.T) {
+	project, canonical, agentCopy := setupAdoptContentMismatchProject(t)
+	agentBefore, err := os.ReadFile(filepath.Join(agentCopy, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
+	if code := Main(args, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Plan) != 1 || envelope.Plan[0].ContentAction == nil || *envelope.Plan[0].ContentAction != "replace" ||
+		len(envelope.Results) != 1 || envelope.Results[0].Status != "adopted" {
+		t.Errorf("replace envelope = %+v", envelope)
+	}
+	canonicalAfter, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(canonicalAfter), "description: Remote") {
+		t.Errorf("canonical was not replaced: %q", canonicalAfter)
+	}
+	agentAfter, err := os.ReadFile(filepath.Join(agentCopy, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(agentAfter, agentBefore) {
+		t.Error("replace modified the independent agent copy")
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteHash, err := computeHash(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := adopted.Skills["pdf"]
+	if entry.ComputedHash != remoteHash || entry.RemoteHash != remoteHash {
+		t.Errorf("replace baselines = %+v, remote %q", entry, remoteHash)
+	}
+	backupRoot := filepath.Join(filepath.Dir(canonical), adoptBackupDirName)
+	entries, err := os.ReadDir(backupRoot)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err == nil && len(entries) != 0 {
+		t.Errorf("replacement backups remain: %v", entries)
+	}
+}
+
+func TestAdoptInteractivePreserveContentMismatch(t *testing.T) {
+	project, canonical, _ := setupAdoptContentMismatchProject(t)
+	localBefore, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	picker := &fakeAdoptPicker{
+		scope: "project", selections: []string{"project:untracked:pdf"},
+		selectAnswers: []string{"preserve"}, confirmed: true,
+	}
+	useFakeAdoptInteraction(t, picker)
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "content: preserve local content") {
+		t.Errorf("interactive preserve plan = %q", out.String())
+	}
+	localAfter, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(localAfter, localBefore) {
+		t.Error("interactive preserve changed canonical content")
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.Skills["pdf"].ComputedHash == adopted.Skills["pdf"].RemoteHash {
+		t.Errorf("interactive preserve baselines = %+v", adopted.Skills["pdf"])
+	}
+}
+
+func TestAdoptContentAssignmentValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		args    []string
+		code    string
+		message string
+	}{
+		{name: "missing value", args: []string{"--content"}, code: "missing-flag-value", message: "--content requires a value"},
+		{name: "malformed", args: []string{"--content", "pdf"}, code: "invalid-assignment", message: `invalid --content assignment "pdf"; use <skill>=<replace|preserve>`},
+		{name: "invalid decision", args: []string{"--content", "pdf=replace-all"}, code: "invalid-assignment", message: `invalid --content assignment "pdf=replace-all"; use <skill>=<replace|preserve>`},
+		{name: "unknown key", args: []string{"--content", "other=preserve"}, code: "unknown-input-key", message: `unknown skill key "other" for --content`},
+		{name: "duplicate key", args: []string{"--content", "pdf=replace", "--content", "pdf=preserve"}, code: "duplicate-input-key", message: `duplicate --content assignment for "pdf"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			isolateGlobal(t)
+			project := t.TempDir()
+			chdir(t, project)
+			writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+			args := append([]string{"adopt", "pdf", "-p", "-y", "--json"}, tt.args...)
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitUsage {
+				t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+			}
+			envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+			if len(envelope.Errors) != 1 || envelope.Errors[0].Code != tt.code || envelope.Errors[0].Message != tt.message ||
+				len(envelope.Plan) != 0 || len(envelope.Results) != 0 {
+				t.Errorf("content validation envelope = %+v", envelope)
+			}
+		})
+	}
+}
+
+func TestAdoptInteractiveReplaceContentMismatch(t *testing.T) {
+	_, canonical, _ := setupAdoptContentMismatchProject(t)
+	picker := &fakeAdoptPicker{
+		scope: "project", selections: []string{"project:untracked:pdf"},
+		selectAnswers: []string{"replace"}, confirmed: true,
+	}
+	useFakeAdoptInteraction(t, picker)
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	if !strings.Contains(out.String(), "content: replace with remote content") {
+		t.Errorf("interactive replace plan = %q", out.String())
+	}
+	data, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "description: Remote") {
+		t.Errorf("interactive replace canonical = %q", data)
+	}
+}
+
+func TestAdoptReplaceStageAndApplyFailures(t *testing.T) {
+	t.Run("stage", func(t *testing.T) {
+		project, canonical, _ := setupAdoptContentMismatchProject(t)
+		originalOps := adoptContentOps
+		t.Cleanup(func() { adoptContentOps = originalOps })
+		adoptContentOps.stage = func(string, string) (string, error) { return "", errors.New("injected stage failure") }
+		var out, errOut bytes.Buffer
+		args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
+		if code := Main(args, &out, &errOut); code != ExitError {
+			t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+		}
+		envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+		if envelope.Results[0].Error == nil || envelope.Results[0].Error.Code != "content-stage-failed" {
+			t.Errorf("stage failure = %+v", envelope.Results[0])
+		}
+		data, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), "description: Local") {
+			t.Errorf("stage failure changed canonical: %q", data)
+		}
+		if _, err := os.Stat(filepath.Join(project, "unpx-lock.json")); !os.IsNotExist(err) {
+			t.Errorf("stage failure wrote a lock: %v", err)
+		}
+	})
+
+	t.Run("apply", func(t *testing.T) {
+		project, canonical, _ := setupAdoptContentMismatchProject(t)
+		originalOps := adoptContentOps
+		t.Cleanup(func() { adoptContentOps = originalOps })
+		renameCalls := 0
+		adoptContentOps.rename = func(oldPath, newPath string) error {
+			renameCalls++
+			if renameCalls == 2 {
+				return errors.New("injected apply failure")
+			}
+			return os.Rename(oldPath, newPath)
+		}
+		var out, errOut bytes.Buffer
+		args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
+		if code := Main(args, &out, &errOut); code != ExitError {
+			t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+		}
+		envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+		if envelope.Results[0].Error == nil || envelope.Results[0].Error.Code != "content-apply-failed" {
+			t.Errorf("apply failure = %+v", envelope.Results[0])
+		}
+		data, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(data), "description: Local") {
+			t.Errorf("apply failure did not restore canonical: %q", data)
+		}
+		if _, err := os.Stat(filepath.Join(project, "unpx-lock.json")); !os.IsNotExist(err) {
+			t.Errorf("apply failure wrote a lock: %v", err)
+		}
+	})
+}
+
+func TestAdoptReplaceLockWriteFailureRollsBackContent(t *testing.T) {
+	project, canonical, _ := setupAdoptContentMismatchProject(t)
+	originalWrites := adoptLockWrites
+	t.Cleanup(func() { adoptLockWrites = originalWrites })
+	adoptLockWrites.unpx = func(string, *lock.File) error { return errors.New("injected lock write failure") }
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
+	if code := Main(args, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if envelope.Results[0].Error == nil || envelope.Results[0].Error.Code != "lock-write-failed" {
+		t.Errorf("lock write failure = %+v", envelope.Results[0])
+	}
+	data, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "description: Local") {
+		t.Errorf("lock failure did not restore canonical: %q", data)
+	}
+	if _, err := os.Stat(filepath.Join(project, "unpx-lock.json")); !os.IsNotExist(err) {
+		t.Errorf("lock failure left an unpx lock: %v", err)
+	}
+}
+
+func TestAdoptReplaceRollbackFailurePreservesRecoveryState(t *testing.T) {
+	project, canonical, _ := setupAdoptContentMismatchProject(t)
+	originalWrites := adoptLockWrites
+	t.Cleanup(func() { adoptLockWrites = originalWrites })
+	calls := 0
+	adoptLockWrites.unpx = func(path string, file *lock.File) error {
+		calls++
+		if calls == 1 {
+			if err := lock.Write(path, file); err != nil {
+				return err
+			}
+			return errors.New("injected write-after-apply")
+		}
+		return errors.New("injected rollback failure")
+	}
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
+	if code := Main(args, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	result := envelope.Results[0]
+	if result.Error == nil || result.Error.Code != "ownership-rollback-failed" ||
+		result.OwnershipResult == nil || *result.OwnershipResult != "recorded" {
+		t.Errorf("rollback failure = %+v", result)
+	}
+	data, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "description: Remote") {
+		t.Errorf("rollback failure changed applied content: %q", data)
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := adopted.Skills["pdf"]; !ok {
+		t.Error("rollback failure removed the only recorded owner")
+	}
+}
+
+func TestAdoptInterruptedReplacementRetry(t *testing.T) {
+	project, canonical, _ := setupAdoptContentMismatchProject(t)
+	localHash, err := computeHash(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	remoteDir := writeAdoptSkill(t, t.TempDir(), "pdf", "---\nname: pdf\ndescription: Remote\n---\n")
+	remoteHash, err := computeHash(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution := adoptResolution{Source: "owner/repo", Path: "skills/pdf", LocalHash: localHash, Hash: remoteHash}
+	replacement, err := adoptReplacementPaths(&adoptCandidate{Name: "pdf", CanonicalPath: canonical}, resolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(replacement.backupPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(canonical, replacement.backupPath); err != nil {
+		t.Fatal(err)
+	}
+	metadata, err := json.Marshal(replacement.metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacement.metadataPath, metadata, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
+	if code := Main(args, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	data, err := os.ReadFile(filepath.Join(canonical, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "description: Remote") {
+		t.Errorf("interrupted retry canonical = %q", data)
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.Skills["pdf"].ComputedHash != adopted.Skills["pdf"].RemoteHash {
+		t.Errorf("interrupted retry baselines = %+v", adopted.Skills["pdf"])
+	}
+}
+
+func TestAdoptCrashLeftDualTrackingRetry(t *testing.T) {
+	project, canonical, _ := setupAdoptContentMismatchProject(t)
+	localHash, err := computeHash(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=replace"}
+	if code := Main(args, &out, &errOut); code != ExitOK {
+		t.Fatalf("initial replace exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	remoteHash, err := computeHash(canonical)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution := adoptResolution{Source: "owner/repo", Path: "skills/pdf", LocalHash: localHash, Hash: remoteHash}
+	replacement, err := adoptReplacementPaths(&adoptCandidate{Name: "pdf", CanonicalPath: canonical}, resolution)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(replacement.backupPath, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(replacement.backupPath, "SKILL.md"), []byte("---\nname: pdf\ndescription: Local\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	currentLock, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	expectedEntry := currentLock.Skills["pdf"]
+	replacement.metadata.Entry = &expectedEntry
+	metadata, err := json.Marshal(replacement.metadata)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(replacement.metadataPath, metadata, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	npxBody := `{"version":2,"skills":{"pdf":{"source":"owner/repo","sourceType":"github","computedHash":"legacy"}}}`
+	if err := os.WriteFile(filepath.Join(project, "skills-lock.json"), []byte(npxBody), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Main([]string{"adopt", "pdf", "-p", "-y", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("dual retry exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	npx, err := uplock.ReadProject(filepath.Join(project, "skills-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := npx.Skills["pdf"]; ok {
+		t.Error("dual retry left npx ownership")
+	}
+	adopted, err := lockReadForTest(filepath.Join(project, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := adopted.Skills["pdf"]; !ok {
+		t.Error("dual retry removed unpx ownership")
+	}
+	if _, err := os.Stat(replacement.metadataPath); !os.IsNotExist(err) {
+		t.Errorf("dual retry left backup metadata: %v", err)
+	}
+}
+
+func TestAdoptContentResolutionPartialSuccess(t *testing.T) {
+	isolateGlobal(t)
+	project := t.TempDir()
+	chdir(t, project)
+	good := writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "good", "---\nname: good\ndescription: Local good\n---\n")
+	bad := writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "bad", "---\nname: bad\ndescription: Local bad\n---\n")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/search":
+			name := r.URL.Query().Get("q")
+			_, _ = fmt.Fprintf(w, `{"skills":[{"id":"one","name":%q,"source":"owner/repo"}]}`, name)
+		case "/owner/repo/tar.gz/HEAD":
+			payload := tarGzForAdd(t, "repo-main", map[string]string{
+				"skills/good/SKILL.md": "---\nname: good\ndescription: Remote good\n---\n",
+				"skills/bad/SKILL.md":  "---\nname: bad\ndescription: Remote bad\n---\n",
+			})
+			_, _ = w.Write(payload)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	defer stubFindAPI(t, server.URL)()
+	defer stubFetchClient(server)()
+
+	var out, errOut bytes.Buffer
+	args := []string{"adopt", "good", "bad", "-p", "-y", "--json", "--content", "good=replace"}
+	if code := Main(args, &out, &errOut); code != ExitError {
+		t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if len(envelope.Results) != 2 || envelope.Results[0].Status != "adopted" ||
+		envelope.Results[1].Status != "failed" || envelope.Results[1].Error == nil || envelope.Results[1].Error.Code != "content-required" ||
+		envelope.Summary.Adopted != 1 || envelope.Summary.Failed != 1 {
+		t.Errorf("partial content envelope = %+v", envelope)
+	}
+	goodData, err := os.ReadFile(filepath.Join(good, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badData, err := os.ReadFile(filepath.Join(bad, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(goodData), "Remote good") || !strings.Contains(string(badData), "Local bad") {
+		t.Errorf("partial content files: good = %q, bad = %q", goodData, badData)
+	}
+}
+
+func TestAdoptContentAssignmentInapplicable(t *testing.T) {
+	t.Run("exact untracked", func(t *testing.T) {
+		project, _ := setupAdoptDuplicatePathProject(t)
+		var out, errOut bytes.Buffer
+		args := []string{"adopt", "pdf", "-p", "-y", "--json", "--source", "pdf=owner/repo", "--path", "pdf=other/pdf", "--content", "pdf=preserve"}
+		if code := Main(args, &out, &errOut); code != ExitUsage {
+			t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+		}
+		envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+		if len(envelope.Errors) != 1 || envelope.Errors[0].Code != "inapplicable-input-key" ||
+			envelope.Errors[0].Message != `--content is not applicable to "pdf"` {
+			t.Errorf("exact content assignment = %+v", envelope)
+		}
+		if _, err := os.Stat(filepath.Join(project, "unpx-lock.json")); !os.IsNotExist(err) {
+			t.Errorf("inapplicable content wrote a lock: %v", err)
+		}
+	})
+
+	for _, origin := range []string{"npx", "unpx"} {
+		t.Run(origin, func(t *testing.T) {
+			isolateGlobal(t)
+			project := t.TempDir()
+			chdir(t, project)
+			writeAdoptSkill(t, filepath.Join(project, ".agents", "skills"), "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+			if origin == "npx" {
+				writeAdoptLocalNpx(t, project, "pdf", "---\nname: pdf\ndescription: PDF\n---\n")
+			} else {
+				body := `{"version":2,"skills":{"pdf":{"source":"owner/repo","sourceType":"github","computedHash":"abc"}}}`
+				if err := os.WriteFile(filepath.Join(project, "unpx-lock.json"), []byte(body), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out, errOut bytes.Buffer
+			args := []string{"adopt", "pdf", "-p", "-y", "--json", "--content", "pdf=preserve"}
+			if code := Main(args, &out, &errOut); code != ExitUsage {
+				t.Fatalf("exit = %d, stdout = %s, stderr = %s", code, out.String(), errOut.String())
+			}
+			envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+			if len(envelope.Errors) != 1 || envelope.Errors[0].Code != "inapplicable-input-key" ||
+				envelope.Errors[0].Message != `--content is not applicable to "pdf"` {
+				t.Errorf("%s content assignment = %+v", origin, envelope)
 			}
 		})
 	}
