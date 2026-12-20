@@ -87,12 +87,13 @@ Behavior notes:
 
 Behavior notes:
 
-- Upstream-managed skills (from `.skill-lock.json` / `skills-lock.json`) are
-  shown marked `managed by npx skills`. Upstream's text output has no such
-  marker; unpx adds it so users can tell the two apart (SPEC.md M3). The JSON
-  shape is upstream's plus the `managedBy` field.
-- Upstream's `status` field (tracked/untracked/modified) is not yet
-  implemented; it needs the drift-hash scan, which lands with M4 `check`.
+- Discovery starts with valid skills in the canonical on-disk store. Independent
+  correlation with the unpx and upstream locks produces Tracked, Missing, and
+  Untracked text groups. Dual-tracked skills repeat under the `unpx` and `npx`
+  subsections. JSON emits one row per tracking relationship and includes the
+  `managedBy` field; untracked rows use null lock metadata.
+- `status: missing` identifies lock entries absent from disk. Installed rows
+  omit `status`; tracked/untracked/modified status values are not implemented.
 
 ## init
 

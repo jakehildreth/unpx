@@ -23,7 +23,7 @@ All decisions in the Decisions section are final. They came from a design interv
 ## Tech Stack
 
 - Go, latest stable, single static binary. Module name: `unpx`.
-- Approved direct dependencies: `charmbracelet/huh`, `charmbracelet/bubbletea` (includes `teatest` for prompt tests), `golang.org/x/sys` (Windows junctions, lockfile). Post-v1: `go-git`.
+- Approved direct dependencies: `charmbracelet/huh`, `charmbracelet/bubbletea` (includes `teatest` for prompt tests), `golang.org/x/sys` (Windows junctions, lockfile), `gopkg.in/yaml.v3` (required only for upstream-compatible `skills list` frontmatter validation), `golang.org/x/text/unicode/norm` (required only for NFC `skills list` identity correlation). Post-v1: `go-git`.
 - The binary itself has **no** sigstore dependency. Attestations are created by GitHub Actions and verified by users with `gh attestation verify`.
 - Everything else is stdlib: `net/http` for fetching, `archive/zip` + `archive/tar` for extraction, `encoding/json` for locks.
 - CI: GitHub Actions.

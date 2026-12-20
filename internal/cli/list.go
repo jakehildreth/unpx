@@ -1,8 +1,6 @@
-// Package cli — list.go implements `unpx skills list` (alias ls). Shows
-// skills from the unpx lock plus skills from the upstream locks marked as
-// managed by `npx skills` (SPEC.md M3). --json output shape mirrors upstream
-// list.ts: name, path, scope, agents, source, sourceUrl, sourceType,
-// renamedFrom, status.
+// Package cli — list.go implements `unpx skills list` (alias ls). It discovers
+// valid skills on disk, correlates them with the unpx and upstream locks, and
+// renders tracking relationships as text or JSON.
 package cli
 
 import (
@@ -11,10 +9,16 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 	"unpx/internal/agents"
 	"unpx/internal/lock"
 	"unpx/internal/uplock"
+
+	"golang.org/x/text/unicode/norm"
+	"gopkg.in/yaml.v3"
 )
 
 // listOptions carries the parsed `list` flags.
@@ -74,6 +78,53 @@ type listEntry struct {
 	ManagedBy string `json:"managedBy"`
 }
 
+// MarshalJSON retains the existing fields while representing absent paths and
+// lock metadata as null rather than empty strings.
+func (e listEntry) MarshalJSON() ([]byte, error) {
+	optional := func(value string) *string {
+		if value == "" {
+			return nil
+		}
+		return &value
+	}
+	optionalMetadata := func(value string) any {
+		if value != "" {
+			return value
+		}
+		if e.ManagedBy == "" {
+			return json.RawMessage("null")
+		}
+		return nil
+	}
+	trackerMetadata := func(value string) *string {
+		if e.ManagedBy == "" {
+			return nil
+		}
+		return &value
+	}
+	var path *string
+	if e.Status != "missing" {
+		path = &e.Path
+	}
+	return json.Marshal(struct {
+		Name        string   `json:"name"`
+		Path        *string  `json:"path"`
+		Scope       string   `json:"scope"`
+		Agents      []string `json:"agents"`
+		Source      *string  `json:"source"`
+		SourceURL   any      `json:"sourceUrl,omitempty"`
+		SourceType  *string  `json:"sourceType"`
+		RenamedFrom any      `json:"renamedFrom,omitempty"`
+		Status      string   `json:"status,omitempty"`
+		ManagedBy   *string  `json:"managedBy"`
+	}{
+		Name: e.Name, Path: path, Scope: e.Scope, Agents: e.Agents,
+		Source: trackerMetadata(e.Source), SourceURL: optionalMetadata(e.SourceURL),
+		SourceType: trackerMetadata(e.SourceType), RenamedFrom: optionalMetadata(e.RenamedFrom),
+		Status: e.Status, ManagedBy: optional(e.ManagedBy),
+	})
+}
+
 // runList is the `list` entry point.
 func runList(argv []string, out, errOut io.Writer) int {
 	opts, err := parseListArgs(argv)
@@ -107,46 +158,68 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 		scope = "global"
 	}
 
-	var entries []listEntry
-	for _, name := range sortedKeys(lk) {
-		e := lk.Skills[name]
-		if len(opts.agent) > 0 && len(intersect(e.Agents, opts.agent)) == 0 {
-			continue
+	unpxLocks := make(map[string]listEntry, len(lk.Skills))
+	for name, e := range lk.Skills {
+		unpxLocks[name] = listEntry{
+			Name: name, Scope: scope, Agents: e.Agents, Source: e.Source,
+			SourceURL: e.SourceURL, SourceType: e.SourceType, RenamedFrom: e.SkillName,
+			ManagedBy: "unpx",
 		}
-		entries = append(entries, listEntry{
-			Name:        name,
-			Path:        filepath.Join(storeDir, name),
-			Scope:       scope,
-			Agents:      e.Agents,
-			Source:      e.Source,
-			SourceURL:   e.SourceURL,
-			SourceType:  e.SourceType,
-			RenamedFrom: e.SkillName,
-			ManagedBy:   "unpx",
-		})
 	}
-
-	// Upstream-managed skills: read-only, marked distinctly.
-	upEntries, err := upstreamListEntries(opts.global, opts.agent)
+	npxLocks, err := upstreamListLocks(opts.global)
 	if err != nil {
 		return err
 	}
-	entries = append(entries, upEntries...)
 
-	// Disk check (upstream list.ts): lock entries whose path is gone are
-	// "missing", listed separately in text output.
-	var installed, missing []listEntry
-	for _, e := range entries {
-		if _, err := os.Stat(e.Path); err != nil {
-			e.Status = "missing"
-			missing = append(missing, e)
-		} else {
-			installed = append(installed, e)
+	discovered, err := discoverCanonicalSkills(storeDir, scope)
+	if err != nil {
+		return err
+	}
+	var tracked, missing, untracked []listEntry
+	matchedUnpx := make(map[string]bool)
+	matchedNpx := make(map[string]bool)
+	for _, skill := range discovered {
+		relationships := 0
+		if key, e, ok := findListLock(unpxLocks, skill.Name); ok {
+			matchedUnpx[key] = true
+			if len(opts.agent) == 0 || len(intersect(e.Agents, opts.agent)) > 0 {
+				e.Name, e.Path = skill.Name, skill.Path
+				tracked = append(tracked, e)
+				relationships++
+			}
+		}
+		if key, e, ok := findListLock(npxLocks, skill.Name); ok {
+			matchedNpx[key] = true
+			e.Name, e.Path = skill.Name, skill.Path
+			tracked = append(tracked, e)
+			relationships++
+		}
+		if relationships == 0 && len(opts.agent) == 0 {
+			untracked = append(untracked, skill)
 		}
 	}
 
+	for key, e := range unpxLocks {
+		if matchedUnpx[key] || (len(opts.agent) > 0 && len(intersect(e.Agents, opts.agent)) == 0) {
+			continue
+		}
+		e.Status = "missing"
+		missing = append(missing, e)
+	}
+	for key, e := range npxLocks {
+		if matchedNpx[key] {
+			continue
+		}
+		e.Status = "missing"
+		missing = append(missing, e)
+	}
+
+	sortListEntries(tracked)
+	sortListEntries(missing)
+	sortListEntries(untracked)
 	if opts.json {
-		all := append(installed, missing...)
+		all := append(tracked, missing...)
+		all = append(all, untracked...)
 		if all == nil {
 			all = []listEntry{}
 		}
@@ -158,43 +231,428 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 		return nil
 	}
 
-	if len(entries) == 0 {
+	if len(tracked)+len(missing)+len(untracked) == 0 {
 		_, _ = fmt.Fprintf(out, "No %s skills found.\n", scope)
 		return nil
 	}
-	printEntry := func(e listEntry) {
-		mark := ""
-		if e.ManagedBy != "unpx" {
-			mark = " (managed by npx skills)"
-		}
-		renamed := ""
-		if e.RenamedFrom != "" {
-			renamed = fmt.Sprintf(" (renamed from %s)", e.RenamedFrom)
-		}
-		_, _ = fmt.Fprintf(out, "%s%s%s\n  %s\n", e.Name, mark, renamed, e.Path)
-	}
-	for _, e := range installed {
-		printEntry(e)
-	}
-	if len(missing) > 0 {
-		_, _ = fmt.Fprintln(out, "\nMissing (in the lock file, not on disk)")
-		for _, e := range missing {
-			_, _ = fmt.Fprintf(out, "  %s  Source: %s\n", e.Name, e.Source)
-		}
-	}
+	printListText(out, tracked, missing, untracked)
 	return nil
 }
 
-// upstreamListEntries reads the upstream lock for the scope and returns its
-// skills marked as managed by npx skills. Read-only; a missing or unreadable
-// upstream lock is not an error (SPEC.md: unpx never writes upstream files,
-// and listing must not fail when the user never ran npx skills).
-func upstreamListEntries(global bool, _ []string) ([]listEntry, error) {
+// discoverCanonicalSkills returns valid skills in the canonical store. A
+// directory without readable string name and description frontmatter is not a skill.
+func discoverCanonicalSkills(storeDir, scope string) ([]listEntry, error) {
+	dirs, err := os.ReadDir(storeDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read skills directory: %w", err)
+	}
+	seen := make(map[string]bool)
+	var skills []listEntry
+	for _, dir := range dirs {
+		path := filepath.Join(storeDir, dir.Name())
+		skillFile, ok := findListSkillFile(path)
+		if !ok {
+			continue
+		}
+		data, err := os.ReadFile(skillFile)
+		if err != nil {
+			continue
+		}
+		name, ok := parseListSkillDefinition(string(data))
+		if !ok {
+			continue
+		}
+		identity := normalizeListSkillIdentity(name)
+		if seen[identity] {
+			continue
+		}
+		seen[identity] = true
+		skills = append(skills, listEntry{Name: name, Path: path, Scope: scope, Agents: []string{}})
+	}
+	sortListEntries(skills)
+	return skills, nil
+}
+
+// findListSkillFile matches SKILL.md case-insensitively, preferring the exact
+// upstream filename and then the first case variant in lexical order.
+func findListSkillFile(dir string) (string, bool) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", false
+	}
+	fallback := ""
+	for _, entry := range entries {
+		if !strings.EqualFold(entry.Name(), "SKILL.md") {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		info, err := os.Stat(path)
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if entry.Name() == "SKILL.md" {
+			return path, true
+		}
+		if fallback == "" {
+			fallback = path
+		}
+	}
+	return fallback, fallback != ""
+}
+
+// parseListSkillDefinition applies upstream's frontmatter prefix tolerance and
+// parses the entire YAML document so errors in unrelated fields invalidate the
+// definition. It is intentionally list-owned; add semantics remain unchanged.
+func parseListSkillDefinition(raw string) (string, bool) {
+	body, ok := listFrontmatterBody(raw)
+	if !ok {
+		return "", false
+	}
+	var fields map[string]any
+	if err := yaml.Unmarshal([]byte(body), &fields); err != nil {
+		return "", false
+	}
+	name, nameOK := fields["name"].(string)
+	description, descriptionOK := fields["description"].(string)
+	name = sanitizeListMetadata(name)
+	description = sanitizeListMetadata(description)
+	if !nameOK || !descriptionOK || name == "" || description == "" {
+		return "", false
+	}
+	return name, true
+}
+
+// sanitizeListMetadata ports upstream display sanitization: strip terminal
+// escapes and controls, collapse CR/LF runs, then trim surrounding whitespace.
+func sanitizeListMetadata(value string) string {
+	value = stripListTerminalEscapes(value)
+	var cleaned strings.Builder
+	lineBreak := false
+	for _, r := range value {
+		if r == '\r' || r == '\n' {
+			if !lineBreak {
+				cleaned.WriteByte(' ')
+			}
+			lineBreak = true
+			continue
+		}
+		cleaned.WriteRune(r)
+		lineBreak = false
+	}
+	return strings.TrimSpace(cleaned.String())
+}
+
+// stripListTerminalEscapes removes CSI, OSC, DCS, PM, APC, two-byte escape,
+// and C0/DEL/C1 control sequences while preserving tabs and line feeds.
+func stripListTerminalEscapes(value string) string {
+	input := []rune(value)
+	output := make([]rune, 0, len(input))
+	for i := 0; i < len(input); {
+		current := input[i]
+		if current == 0x1b {
+			if i+1 >= len(input) {
+				i++
+				continue
+			}
+			next := input[i+1]
+			switch next {
+			case ']':
+				start := i + 2
+				end := -1
+				for j := start; j < len(input); j++ {
+					if input[j] == '\a' {
+						end = j + 1
+						break
+					}
+					if input[j] == 0x1b && j+1 < len(input) && input[j+1] == '\\' {
+						end = j + 2
+						break
+					}
+				}
+				if end >= 0 {
+					i = end
+				} else {
+					i = start
+				}
+				continue
+			case 'P', '^', '_':
+				start := i + 2
+				end := -1
+				for j := start; j+1 < len(input); j++ {
+					if input[j] == 0x1b && input[j+1] == '\\' {
+						end = j + 2
+						break
+					}
+				}
+				if end >= 0 {
+					i = end
+				} else {
+					i = start
+				}
+				continue
+			case '[':
+				j := i + 2
+				for j < len(input) && input[j] >= 0x30 && input[j] <= 0x3f {
+					j++
+				}
+				for j < len(input) && input[j] >= 0x20 && input[j] <= 0x2f {
+					j++
+				}
+				if j < len(input) && input[j] >= 0x40 && input[j] <= 0x7e {
+					i = j + 1
+				} else {
+					i += 2
+				}
+				continue
+			default:
+				if next >= 0x20 && next <= 0x7e {
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+		}
+		if current <= 0x1f && current != '\t' && current != '\n' || current >= 0x7f && current <= 0x9f {
+			i++
+			continue
+		}
+		output = append(output, current)
+		i++
+	}
+	return string(output)
+}
+
+// listFrontmatterBody ports upstream frontmatterOffset and delimiter matching
+// for BOMs, blank lines, and HTML comments before the opening delimiter.
+func listFrontmatterBody(raw string) (string, bool) {
+	raw = strings.TrimPrefix(raw, "\ufeff")
+	offset := 0
+	for offset < len(raw) {
+		switch {
+		case strings.ContainsRune(" \t\r\n", rune(raw[offset])):
+			offset++
+		case strings.HasPrefix(raw[offset:], "<!--"):
+			end := strings.Index(raw[offset+4:], "-->")
+			if end < 0 {
+				return "", false
+			}
+			offset += 4 + end + 3
+		default:
+			goto delimiter
+		}
+	}
+
+delimiter:
+	if offset > 0 && raw[offset-1] != '\n' {
+		return "", false
+	}
+	text := raw[offset:]
+	var body string
+	switch {
+	case strings.HasPrefix(text, "---\n"):
+		body = text[4:]
+	case strings.HasPrefix(text, "---\r\n"):
+		body = text[5:]
+	default:
+		return "", false
+	}
+	lines := strings.Split(body, "\n")
+	for i, line := range lines {
+		if strings.TrimSuffix(line, "\r") == "---" {
+			return strings.Join(lines[:i], "\n"), true
+		}
+	}
+	return "", false
+}
+
+// findListLock correlates by exact name, normalized lock key, or the original
+// frontmatter identity recorded for a renamed installation.
+func findListLock(locks map[string]listEntry, name string) (string, listEntry, bool) {
+	if e, ok := locks[name]; ok {
+		return name, e, true
+	}
+	identity := normalizeListSkillIdentity(name)
+	for _, key := range sortedListLockKeys(locks) {
+		e := locks[key]
+		if normalizeListSkillIdentity(key) == identity || (e.RenamedFrom != "" && normalizeListSkillIdentity(e.RenamedFrom) == identity) {
+			return key, e, true
+		}
+	}
+	return "", listEntry{}, false
+}
+
+// normalizeListSkillIdentity ports upstream sanitizeName for list correlation:
+// lowercase NFC, retain the ASCII normalization, and keep non-ASCII-only names
+// distinct by Unicode letter, mark, and number identity.
+func normalizeListSkillIdentity(name string) string {
+	normalized := norm.NFC.String(strings.ToLower(name))
+	var ascii strings.Builder
+	separator := false
+	for _, r := range normalized {
+		if r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '.' || r == '_' {
+			ascii.WriteRune(r)
+			separator = false
+		} else if !separator {
+			ascii.WriteByte('-')
+			separator = true
+		}
+	}
+	sanitized := strings.Trim(ascii.String(), ".-")
+	if strings.ContainsAny(sanitized, "abcdefghijklmnopqrstuvwxyz0123456789") {
+		return truncateListIdentity(sanitized)
+	}
+
+	var nonASCII strings.Builder
+	separator = false
+	for _, r := range normalized {
+		if unicode.IsLetter(r) || unicode.IsMark(r) || unicode.IsNumber(r) {
+			nonASCII.WriteRune(r)
+			separator = false
+		} else if !separator {
+			nonASCII.WriteByte('-')
+			separator = true
+		}
+	}
+	var cleaned strings.Builder
+	afterSeparator := true
+	for _, r := range nonASCII.String() {
+		if unicode.IsMark(r) && afterSeparator {
+			continue
+		}
+		cleaned.WriteRune(r)
+		afterSeparator = r == '-'
+	}
+	result := strings.Trim(cleaned.String(), "-")
+	if result == "" {
+		result = sanitized
+	}
+	if result == "" {
+		return "unnamed-skill"
+	}
+	return truncateListIdentity(result)
+}
+
+func truncateListIdentity(value string) string {
+	if len(value) <= 255 {
+		return value
+	}
+	end := 255
+	for end > 0 && !utf8.RuneStart(value[end]) {
+		end--
+	}
+	return value[:end]
+}
+
+func sortedListLockKeys(locks map[string]listEntry) []string {
+	keys := make([]string, 0, len(locks))
+	for key := range locks {
+		keys = append(keys, key)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func sortListEntries(entries []listEntry) {
+	sort.SliceStable(entries, func(i, j int) bool {
+		if entries[i].ManagedBy != entries[j].ManagedBy {
+			return entries[i].ManagedBy == "unpx"
+		}
+		left, right := strings.ToLower(entries[i].Name), strings.ToLower(entries[j].Name)
+		if left != right {
+			return left < right
+		}
+		return entries[i].Name < entries[j].Name
+	})
+}
+
+// printListText renders the approved tracked, missing, and untracked groups.
+func printListText(out io.Writer, tracked, missing, untracked []listEntry) {
+	printTrackerGroup := func(title string, entries []listEntry, missingEntries bool) {
+		if len(entries) == 0 {
+			return
+		}
+		_, _ = fmt.Fprintln(out, title)
+		for _, manager := range []string{"unpx", "npx skills"} {
+			var group []listEntry
+			for _, e := range entries {
+				if e.ManagedBy == manager {
+					group = append(group, e)
+				}
+			}
+			if len(group) == 0 {
+				continue
+			}
+			label := manager
+			if manager == "npx skills" {
+				label = "npx"
+			}
+			_, _ = fmt.Fprintf(out, "  %s\n", label)
+			width := 0
+			for _, e := range group {
+				if len(e.Name) > width {
+					width = len(e.Name)
+				}
+			}
+			for _, e := range group {
+				if missingEntries {
+					_, _ = fmt.Fprintf(out, "    %-*s  Source: %s\n", width, e.Name, e.Source)
+				} else {
+					_, _ = fmt.Fprintf(out, "    %-*s  %s\n", width, e.Name, shortenListPath(e.Path))
+				}
+			}
+		}
+	}
+
+	printTrackerGroup("Tracked: in the lock file, on disk", tracked, false)
+	if len(tracked) > 0 && len(missing) > 0 {
+		_, _ = fmt.Fprintln(out)
+	}
+	printTrackerGroup("Missing: in the lock file, not on disk", missing, true)
+	if len(untracked) > 0 {
+		if len(tracked)+len(missing) > 0 {
+			_, _ = fmt.Fprintln(out)
+		}
+		_, _ = fmt.Fprintln(out, "Untracked: not in a lock file, on disk")
+		width := 0
+		for _, e := range untracked {
+			if len(e.Name) > width {
+				width = len(e.Name)
+			}
+		}
+		for _, e := range untracked {
+			_, _ = fmt.Fprintf(out, "  %-*s  %s\n", width, e.Name, shortenListPath(e.Path))
+		}
+	}
+}
+
+// shortenListPath replaces home with ~ and the working directory with . on
+// whole path-segment boundaries, matching upstream's text output.
+func shortenListPath(path string) string {
+	if home, err := os.UserHomeDir(); err == nil {
+		if path == home || strings.HasPrefix(path, home+string(os.PathSeparator)) {
+			return "~" + strings.TrimPrefix(path, home)
+		}
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		if path == cwd || strings.HasPrefix(path, cwd+string(os.PathSeparator)) {
+			return "." + strings.TrimPrefix(path, cwd)
+		}
+	}
+	return path
+}
+
+// upstreamListLocks reads the upstream lock for the scope. Read-only; a
+// missing upstream lock is not an error.
+func upstreamListLocks(global bool) (map[string]listEntry, error) {
 	scope := "project"
 	if global {
 		scope = "global"
 	}
-
+	locks := make(map[string]listEntry)
 	if global {
 		gp, err := uplock.GlobalLockPath()
 		if err != nil {
@@ -203,25 +661,18 @@ func upstreamListEntries(global bool, _ []string) ([]listEntry, error) {
 		gf, err := uplock.ReadGlobal(gp)
 		if err != nil {
 			if os.IsNotExist(err) {
-				return nil, nil
+				return locks, nil
 			}
 			return nil, fmt.Errorf("read upstream global lock: %w", err)
 		}
-		home, _ := os.UserHomeDir()
-		var out []listEntry
 		for name, e := range gf.Skills {
-			out = append(out, listEntry{
-				Name:        name,
-				Path:        filepath.Join(home, ".agents", "skills", name),
-				Scope:       scope,
-				Source:      e.Source,
-				SourceURL:   e.SourceURL,
-				SourceType:  e.SourceType,
-				RenamedFrom: e.SkillName,
-				ManagedBy:   "npx skills",
-			})
+			locks[name] = listEntry{
+				Name: name, Scope: scope, Agents: []string{}, Source: e.Source,
+				SourceURL: e.SourceURL, SourceType: e.SourceType, RenamedFrom: e.SkillName,
+				ManagedBy: "npx skills",
+			}
 		}
-		return out, nil
+		return locks, nil
 	}
 
 	cwd, err := os.Getwd()
@@ -231,22 +682,16 @@ func upstreamListEntries(global bool, _ []string) ([]listEntry, error) {
 	pf, err := uplock.ReadProject(filepath.Join(cwd, "skills-lock.json"))
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, nil
+			return locks, nil
 		}
 		return nil, fmt.Errorf("read upstream project lock: %w", err)
 	}
-	var out []listEntry
 	for name, e := range pf.Skills {
-		out = append(out, listEntry{
-			Name:        name,
-			Path:        filepath.Join(cwd, ".agents", "skills", name),
-			Scope:       scope,
-			Source:      e.Source,
-			SourceURL:   e.SourceURL,
-			SourceType:  e.SourceType,
-			RenamedFrom: e.SkillName,
-			ManagedBy:   "npx skills",
-		})
+		locks[name] = listEntry{
+			Name: name, Scope: scope, Agents: []string{}, Source: e.Source,
+			SourceURL: e.SourceURL, SourceType: e.SourceType, RenamedFrom: e.SkillName,
+			ManagedBy: "npx skills",
+		}
 	}
-	return out, nil
+	return locks, nil
 }
