@@ -94,6 +94,7 @@ type adoptCandidate struct {
 	SourceBaseURL string
 	UnpxEntry     lock.Entry
 	HasUnpx       bool
+	RecoveryPath  string
 }
 
 func (c *adoptCandidate) Selector() string {
@@ -132,6 +133,16 @@ var adoptLockWrites = struct {
 	unpx func(string, *lock.File) error
 	npx  func(string, *uplock.RawFile) error
 }{unpx: lock.Write, npx: uplock.WriteRaw}
+
+var adoptLockReads = struct {
+	unpx func(string) (*lock.File, error)
+	npx  func(string, bool) (*uplock.RawFile, error)
+}{unpx: lock.Read, npx: uplock.ReadRaw}
+
+var adoptLockAcquires = struct {
+	unpx func(string) (func(), error)
+	npx  func(string) (func(), error)
+}{unpx: lock.Acquire, npx: uplock.Acquire}
 
 func newAdoptEnvelope() *adoptEnvelope {
 	return &adoptEnvelope{
@@ -258,10 +269,6 @@ func runAdopt(argv []string, out, errOut io.Writer) int {
 	}
 	if cancelled {
 		return finishAdoptEmpty(opts.json, out)
-	}
-
-	if err := recoverAdoptContentBackups(opts.global, opts.project); err != nil {
-		return finishAdoptRuntime(opts.json, &adoptError{Code: "content-rollback-failed", Message: fmt.Sprintf("failed to restore canonical content for %q: %v", "adoption retry", err), Details: map[string]any{}}, out, errOut)
 	}
 
 	candidates, err := discoverAdoptCandidates(scopes)
@@ -453,7 +460,7 @@ func discoverAdoptScope(global bool) ([]*adoptCandidate, error) {
 	if err != nil {
 		return nil, err
 	}
-	unpxLock, err := lock.Read(unpxPath)
+	unpxLock, err := adoptLockReads.unpx(unpxPath)
 	if err != nil {
 		return nil, err
 	}
@@ -508,10 +515,29 @@ func discoverAdoptScope(global bool) ([]*adoptCandidate, error) {
 			byName[entry.Name()] = candidate
 		}
 	}
+	recoveryPaths, err := discoverAdoptRecoveryPaths(global)
+	if err != nil {
+		return nil, err
+	}
+	for name, metadataPath := range recoveryPaths {
+		candidate := byName[name]
+		if candidate == nil {
+			candidate = &adoptCandidate{Name: name, Scope: scope, CanonicalPath: filepath.Join(store, name)}
+			byName[name] = candidate
+		}
+		candidate.Origin = "untracked"
+		candidate.RecoveryPath = metadataPath
+		candidate.CanonicalPath = filepath.Join(store, name)
+	}
 
 	candidates := make([]*adoptCandidate, 0, len(byName))
 	for _, candidate := range byName {
-		candidate.Valid, candidate.InvalidCause = validateAdoptCanonical(candidate.CanonicalPath)
+		if candidate.RecoveryPath != "" {
+			candidate.Valid = true
+			candidate.InvalidCause = ""
+		} else {
+			candidate.Valid, candidate.InvalidCause = validateAdoptCanonical(candidate.CanonicalPath)
+		}
 		candidates = append(candidates, candidate)
 	}
 	sort.Slice(candidates, func(i, j int) bool { return candidates[i].Name < candidates[j].Name })
@@ -730,6 +756,41 @@ func matchAdoptSelector(input string, candidates []*adoptCandidate) ([]*adoptCan
 	return matches, nil
 }
 
+func prepareAdoptRecovery(candidate *adoptCandidate, envelope *adoptEnvelope, prepared map[string]adoptPrepared, fetchOpts fetch.Options) {
+	base := adoptPlanEntry{Selector: candidate.Selector(), Name: candidate.Name, Scope: candidate.Scope, Origin: candidate.Origin}
+	result := adoptResult{adoptPlanEntry: base}
+	replacement, err := readAdoptReplacement(candidate.RecoveryPath, candidate.Global())
+	if err != nil {
+		result.Status = "failed"
+		result.OwnershipResult = new("unknown")
+		result.Error = adoptContentRollbackError(candidate, adoptResolution{}, "read replacement metadata", err,
+			adoptInconsistency{Code: "replacement-metadata", Message: "recovery metadata is invalid or unavailable"})
+		envelope.Results = append(envelope.Results, result)
+		return
+	}
+	metadata := replacement.metadata
+	if metadata.Source != "" {
+		base.Source = new(metadata.Source)
+	}
+	if metadata.SkillPath != "" {
+		base.Path = new(metadata.SkillPath)
+	}
+	base.ContentAction = new("replace")
+	base.OwnershipAction = new("record")
+	resolution := adoptResolution{
+		Source: metadata.Source, Path: metadata.SkillPath, Action: "replace",
+		LocalHash: metadata.LocalHash, Hash: metadata.RemoteHash,
+	}
+	entry := lock.Entry{
+		Source: metadata.Source, SourceType: string(source.TypeGitHub), SkillPath: metadata.SkillPath,
+		ComputedHash: metadata.RemoteHash, RemoteHash: metadata.RemoteHash, Mode: lock.ModeSymlink,
+	}
+	prepared[candidate.Selector()] = adoptPrepared{candidate: candidate, entry: entry, canonicalHash: metadata.LocalHash, resolution: resolution, fetchOpts: fetchOpts}
+	result.adoptPlanEntry = base
+	envelope.Plan = append(envelope.Plan, base)
+	envelope.Results = append(envelope.Results, result)
+}
+
 func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, prepared map[string]adoptPrepared, fetchOpts fetch.Options, sourceAssignments, pathAssignments, contentAssignments map[string]string, interactive bool, picker adoptPicker) {
 	base := adoptPlanEntry{Selector: candidate.Selector(), Name: candidate.Name, Scope: candidate.Scope, Origin: candidate.Origin}
 	result := adoptResult{adoptPlanEntry: base}
@@ -741,6 +802,10 @@ func prepareAdoptCandidate(candidate *adoptCandidate, envelope *adoptEnvelope, p
 		result.OwnershipResult = new("already-unpx")
 		result.SkipReason = new("already-adopted")
 		envelope.Results = append(envelope.Results, result)
+		return
+	}
+	if candidate.RecoveryPath != "" {
+		prepareAdoptRecovery(candidate, envelope, prepared, fetchOpts)
 		return
 	}
 	if candidate.Entry.Source != "" {
@@ -1145,6 +1210,38 @@ func adoptRemoteSkillRoot(candidate *adoptCandidate, fetched *fetchedSource) (st
 
 func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 	candidate := item.candidate
+	if candidate.RecoveryPath != "" {
+		outcome, recoveryErr := recoverAdoptBackup(candidate)
+		if recoveryErr != nil {
+			result.Status = "failed"
+			result.OwnershipResult = new(outcome.ownership)
+			result.Error = recoveryErr
+			return
+		}
+		if outcome.state == "completed" {
+			result.Status = "adopted"
+			result.OwnershipResult = new("recorded")
+			return
+		}
+		if item.resolution.Source == "" || item.resolution.Path == "" {
+			result.Status = "failed"
+			result.OwnershipResult = new("unchanged")
+			result.Error = adoptContentStageError(candidate, errors.New("remote source metadata is unavailable for adoption retry"))
+			return
+		}
+		agents, agentHashes, err := discoverAdoptAgentCopies(candidate)
+		if err != nil {
+			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: %v", candidate.Selector(), err), "unchanged", nil)
+			return
+		}
+		item.entry.Agents = agents
+		item.entry.AgentHashes = agentHashes
+		if len(agentHashes) > 0 {
+			item.entry.Mode = lock.ModeCopy
+		}
+		item.canonicalHash = item.resolution.LocalHash
+		candidate.RecoveryPath = ""
+	}
 	unpxPath, err := lockPath(candidate.Global())
 	if err != nil {
 		failAdopt(result, "lock-acquire-failed", fmt.Sprintf("failed to acquire ownership locks for %q: %v", candidate.Selector(), err), "unchanged", nil)
@@ -1160,7 +1257,7 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 		return
 	}
 	defer release()
-	unpxLock, err := lock.Read(unpxPath)
+	unpxLock, err := adoptLockReads.unpx(unpxPath)
 	if err != nil {
 		failAdopt(result, "lock-read-failed", fmt.Sprintf("failed to read unpx lock for %q: %v", candidate.Selector(), err), "unchanged", nil)
 		return
@@ -1196,23 +1293,19 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 	}
 	unpxLock.Skills[candidate.Name] = item.entry
 	if err := adoptLockWrites.unpx(unpxPath, unpxLock); err != nil {
-		observed, readErr := lock.Read(unpxPath)
+		observed, readErr := adoptLockReads.unpx(unpxPath)
 		if readErr != nil {
 			failAdopt(result, "ownership-transfer-failed", fmt.Sprintf("ownership transfer failed for %q during write unpx lock: %v", candidate.Selector(), readErr), "unknown", map[string]any{"operation": "write unpx lock", "inconsistencies": []adoptInconsistency{}})
 			return
 		}
 		if _, recorded := observed.Skills[candidate.Name]; recorded {
 			if rollbackErr := rollbackAdoptedUntracked(candidate, unpxPath, observed, replacement, item.resolution); rollbackErr != nil {
-				ownership := "rolled-back"
-				if rollbackErr.Code == "ownership-rollback-failed" {
-					ownership = "recorded"
-				}
 				result.Status = "failed"
-				result.OwnershipResult = new(ownership)
+				result.OwnershipResult = new(adoptRollbackOwnership(rollbackErr))
 				result.Error = rollbackErr
 				return
 			}
-			failAdopt(result, "lock-write-failed", fmt.Sprintf("failed to write unpx lock for %q: %v", candidate.Selector(), err), "rolled-back", nil)
+			failAdopt(result, "lock-write-failed", fmt.Sprintf("failed to write unpx lock for %q: %v", candidate.Selector(), err), "rolled-back", adoptTransferDetails("write unpx lock", nil))
 			return
 		}
 		if replacement != nil {
@@ -1226,7 +1319,7 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 		failAdopt(result, "lock-write-failed", fmt.Sprintf("failed to write unpx lock for %q: %v", candidate.Selector(), err), "unchanged", nil)
 		return
 	}
-	observed, err := lock.Read(unpxPath)
+	observed, err := adoptLockReads.unpx(unpxPath)
 	if err != nil {
 		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: %v", candidate.Selector(), err), "unknown", nil)
 		return
@@ -1236,19 +1329,15 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 		return
 	}
 	if replacement != nil {
-		canonicalHash, hashErr := computeHash(replacement.metadata.CanonicalPath)
+		canonicalHash, hashErr := adoptContentHash(replacement.metadata.CanonicalPath)
 		if hashErr != nil || canonicalHash != item.entry.ComputedHash {
 			if rollbackErr := rollbackAdoptedUntracked(candidate, unpxPath, observed, replacement, item.resolution); rollbackErr != nil {
-				ownership := "rolled-back"
-				if rollbackErr.Code == "ownership-rollback-failed" {
-					ownership = "recorded"
-				}
 				result.Status = "failed"
-				result.OwnershipResult = new(ownership)
+				result.OwnershipResult = new(adoptRollbackOwnership(rollbackErr))
 				result.Error = rollbackErr
 				return
 			}
-			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: canonical content does not match the adopted baseline", candidate.Selector()), "rolled-back", nil)
+			failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: canonical content does not match the adopted baseline", candidate.Selector()), "rolled-back", adoptTransferDetails("verify canonical content", nil))
 			return
 		}
 		if err := replacement.cleanup(); err != nil {
@@ -1258,6 +1347,17 @@ func executeAdoptUntracked(item adoptPrepared, result *adoptResult) {
 	}
 	result.Status = "adopted"
 	result.OwnershipResult = new("recorded")
+}
+
+func adoptRollbackOwnership(err *adoptError) string {
+	switch err.Code {
+	case "ownership-rollback-failed":
+		return "recorded"
+	case "content-rollback-failed":
+		return "unchanged"
+	default:
+		return "rolled-back"
+	}
 }
 
 func rollbackAdoptedUntracked(candidate *adoptCandidate, unpxPath string, observed *lock.File, replacement *adoptReplacement, resolution adoptResolution) *adoptError {
@@ -1308,12 +1408,12 @@ func executeAdopt(item adoptPrepared, result *adoptResult) {
 	}
 	defer releaseNpx()
 
-	unpxLock, err := lock.Read(unpxPath)
+	unpxLock, err := adoptLockReads.unpx(unpxPath)
 	if err != nil {
 		failAdopt(result, "lock-read-failed", fmt.Sprintf("failed to read unpx lock for %q: %v", candidate.Selector(), err), "unknown", nil)
 		return
 	}
-	npxLock, err := uplock.ReadRaw(npxPath, candidate.Global())
+	npxLock, err := adoptLockReads.npx(npxPath, candidate.Global())
 	if err != nil {
 		failAdopt(result, "lock-read-failed", fmt.Sprintf("failed to read npx lock for %q: %v", candidate.Selector(), err), "unknown", nil)
 		return
@@ -1351,8 +1451,8 @@ func executeAdopt(item adoptPrepared, result *adoptResult) {
 		return
 	}
 
-	verifiedUnpx, unpxErr := lock.Read(unpxPath)
-	verifiedNpx, npxErr := uplock.ReadRaw(npxPath, candidate.Global())
+	verifiedUnpx, unpxErr := adoptLockReads.unpx(unpxPath)
+	verifiedNpx, npxErr := adoptLockReads.npx(npxPath, candidate.Global())
 	if unpxErr != nil || npxErr != nil {
 		failAdopt(result, "ownership-verification-failed", fmt.Sprintf("failed to verify ownership for %q: locks could not be re-read", candidate.Selector()), "unknown", nil)
 		return
@@ -1379,8 +1479,8 @@ func recoverAdoptUnpxWriteFailure(item adoptPrepared, result *adoptResult, unpxP
 	candidate := item.candidate
 	inconsistencies := make([]adoptInconsistency, 0)
 	details := map[string]any{"operation": "write unpx lock", "inconsistencies": inconsistencies}
-	observedUnpx, unpxErr := lock.Read(unpxPath)
-	observedNpx, npxErr := uplock.ReadRaw(npxPath, candidate.Global())
+	observedUnpx, unpxErr := adoptLockReads.unpx(unpxPath)
+	observedNpx, npxErr := adoptLockReads.npx(npxPath, candidate.Global())
 	if unpxErr != nil || npxErr != nil {
 		failAdopt(result, "ownership-transfer-failed", fmt.Sprintf("ownership transfer failed for %q during write unpx lock: %v", candidate.Selector(), writeErr), "unknown", details)
 		return
@@ -1410,7 +1510,7 @@ func recoverAdoptUnpxWriteFailure(item adoptPrepared, result *adoptResult, unpxP
 		delete(observedUnpx.Skills, candidate.Name)
 	}
 	rollbackErr := adoptLockWrites.unpx(unpxPath, observedUnpx)
-	afterRollback, readErr := lock.Read(unpxPath)
+	afterRollback, readErr := adoptLockReads.unpx(unpxPath)
 	restored := false
 	if readErr == nil {
 		current, ok := afterRollback.Skills[candidate.Name]
@@ -1439,7 +1539,7 @@ func recoverAdoptUnpxWriteFailure(item adoptPrepared, result *adoptResult, unpxP
 
 func recoverAdoptWriteFailure(item adoptPrepared, result *adoptResult, unpxPath, npxPath string, previous lock.Entry, hadUnpx, wroteUnpx bool, writeErr error) {
 	candidate := item.candidate
-	observedNpx, npxErr := uplock.ReadRaw(npxPath, candidate.Global())
+	observedNpx, npxErr := adoptLockReads.npx(npxPath, candidate.Global())
 	if npxErr != nil {
 		failAdopt(result, "ownership-transfer-failed", fmt.Sprintf("ownership transfer failed for %q during remove npx record: %v", candidate.Selector(), writeErr), "unknown", map[string]any{"operation": "remove npx record", "inconsistencies": []adoptInconsistency{}})
 		return
@@ -1451,7 +1551,7 @@ func recoverAdoptWriteFailure(item adoptPrepared, result *adoptResult, unpxPath,
 
 	inconsistencies := make([]adoptInconsistency, 0)
 	if wroteUnpx {
-		observedUnpx, err := lock.Read(unpxPath)
+		observedUnpx, err := adoptLockReads.unpx(unpxPath)
 		if err != nil {
 			inconsistencies = append(inconsistencies, adoptInconsistency{Code: "lock-read-failed", Message: err.Error()})
 		} else {
@@ -1477,9 +1577,24 @@ func recoverAdoptWriteFailure(item adoptPrepared, result *adoptResult, unpxPath,
 	failAdopt(result, "lock-write-failed", fmt.Sprintf("failed to write npx lock for %q: %v", candidate.Selector(), writeErr), ownership, details)
 }
 
+func adoptTransferDetails(operation string, inconsistencies []adoptInconsistency) map[string]any {
+	if inconsistencies == nil {
+		inconsistencies = []adoptInconsistency{}
+	}
+	return map[string]any{"operation": operation, "inconsistencies": inconsistencies}
+}
+
 func failAdopt(result *adoptResult, code, message, ownership string, details map[string]any) {
 	if details == nil {
 		details = map[string]any{}
+	}
+	if code == "ownership-transfer-failed" || code == "ownership-rollback-failed" || code == "content-rollback-failed" || ownership == "rolled-back" {
+		if _, ok := details["operation"]; !ok {
+			details["operation"] = "ownership transfer"
+		}
+		if _, ok := details["inconsistencies"]; !ok {
+			details["inconsistencies"] = []adoptInconsistency{}
+		}
 	}
 	result.Status = "failed"
 	result.OwnershipResult = new(ownership)

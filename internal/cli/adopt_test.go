@@ -3076,7 +3076,12 @@ func TestAdoptInterruptedReplacementRetry(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolution := adoptResolution{Source: "owner/repo", Path: "skills/pdf", LocalHash: localHash, Hash: strings.Repeat("a", 64)}
+	remoteDir := writeAdoptSkill(t, t.TempDir(), "pdf", "---\nname: pdf\ndescription: Remote\n---\n")
+	remoteHash, err := computeHash(remoteDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolution := adoptResolution{Source: "owner/repo", Path: "skills/pdf", LocalHash: localHash, Hash: remoteHash}
 	replacement, err := adoptReplacementPaths(&adoptCandidate{Name: "pdf", CanonicalPath: canonical}, resolution)
 	if err != nil {
 		t.Fatal(err)
