@@ -59,7 +59,7 @@ unpx skills check                        # find and repair broken links
 
 ## A note on locks
 
-unpx keeps its own lock files and *reads* the ones `npx skills` writes... but never writes them. Why? `npx skills` silently wipes its global lock when it finds a format it doesn't like. I am not going to be the tool that eats your install records with no warning. If an unpx lock is from an unknown newer version, unpx stops and asks instead of quietly destroying data.
+unpx keeps its own lock files and reads the ones `npx skills` writes. Only `adopt` writes an npx lock, and only to transfer selected ownership records with an upstream-compatible mutex and a raw-preserving writer. Every other command leaves npx locks untouched. Why so careful? `npx skills` silently wipes its global lock when it finds a format it doesn't like. I am not going to be the tool that eats your install records with no warning. If an unpx lock is from an unknown newer version, unpx stops and asks instead of quietly destroying data.
 
 ## Development
 

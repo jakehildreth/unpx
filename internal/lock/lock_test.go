@@ -3,6 +3,7 @@ package lock
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -72,7 +73,7 @@ func TestRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if out.Version != in.Version || len(out.Skills) != len(in.Skills) {
+	if out.Version != CurrentVersion || CurrentVersion != 2 || len(out.Skills) != len(in.Skills) {
 		t.Fatalf("round trip mismatch: %+v", out)
 	}
 	for name, e := range in.Skills {
@@ -83,6 +84,77 @@ func TestRoundTrip(t *testing.T) {
 		if got.Source != e.Source || got.Mode != e.Mode || got.ComputedHash != e.ComputedHash {
 			t.Errorf("skill %q changed: %+v", name, got)
 		}
+	}
+}
+
+func TestV1ConversionSeedsApplicableBaselines(t *testing.T) {
+	const hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	dir := t.TempDir()
+	path := filepath.Join(dir, "unpx-lock.json")
+	writeJSON(t, path, map[string]any{
+		"version": 1,
+		"skills": map[string]any{
+			"remote": map[string]any{
+				"source": "owner/repo", "sourceType": "github", "computedHash": hash,
+				"mode": "copy", "agents": []string{"codex"},
+			},
+			"linked": map[string]any{
+				"source": "owner/repo", "sourceType": "github", "computedHash": hash,
+				"mode": "symlink", "agents": []string{"claude-code"},
+			},
+			"local": map[string]any{
+				"source": "../skill", "sourceType": "local", "computedHash": hash,
+			},
+			"unresolved": map[string]any{
+				"source": "owner/repo", "sourceType": "github", "computedHash": "github-tree-sha",
+				"mode": "copy", "agents": []string{"codex"},
+			},
+		},
+	})
+
+	f, err := Read(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Version != 2 {
+		t.Fatalf("version = %d, want 2", f.Version)
+	}
+	remote := f.Skills["remote"]
+	if remote.ComputedHash != hash || remote.RemoteHash != hash || remote.AgentHashes["codex"] != hash {
+		t.Errorf("remote baselines not seeded: %+v", remote)
+	}
+	if linked := f.Skills["linked"]; linked.RemoteHash != hash || len(linked.AgentHashes) != 0 {
+		t.Errorf("linked baselines = %+v", linked)
+	}
+	if local := f.Skills["local"]; local.ComputedHash != hash || local.RemoteHash != "" {
+		t.Errorf("local baselines = %+v", local)
+	}
+	if unresolved := f.Skills["unresolved"]; unresolved.ComputedHash != "" || unresolved.RemoteHash != "" || len(unresolved.AgentHashes) != 0 {
+		t.Errorf("unresolved baselines = %+v", unresolved)
+	}
+
+	if err := Write(path, f); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var raw struct {
+		Version int `json:"version"`
+		Skills  map[string]struct {
+			RemoteHash  string            `json:"remoteHash"`
+			AgentHashes map[string]string `json:"agentHashes"`
+		} `json:"skills"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		t.Fatal(err)
+	}
+	if raw.Version != 2 || raw.Skills["remote"].RemoteHash != hash || raw.Skills["remote"].AgentHashes["codex"] != hash {
+		t.Errorf("v2 write = %s", data)
+	}
+	if raw.Skills["local"].RemoteHash != "" {
+		t.Errorf("local source gained remoteHash: %s", data)
 	}
 }
 
@@ -205,6 +277,9 @@ func TestContention(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "another unpx process") {
 		t.Errorf("contention error should match spec wording, got: %v", err)
+	}
+	if !errors.Is(err, ErrHeld) {
+		t.Errorf("contention error = %v, want ErrHeld", err)
 	}
 
 	release()

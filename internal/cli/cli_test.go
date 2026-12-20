@@ -15,7 +15,7 @@ import (
 // reached the command's flag parser and exited 2 with "unknown flag".
 func TestSubcommandHelpShortCircuits(t *testing.T) {
 	for _, helpFlag := range []string{"--help", "-h"} {
-		for _, cmd := range []string{"add", "remove", "rm", "list", "init", "update", "check", "find", "use", "import"} {
+		for _, cmd := range []string{"add", "remove", "rm", "list", "init", "update", "check", "find", "use", "adopt", "import"} {
 			t.Run(cmd+" "+helpFlag, func(t *testing.T) {
 				var out, errOut bytes.Buffer
 				code := Main([]string{cmd, helpFlag}, &out, &errOut)
@@ -24,6 +24,24 @@ func TestSubcommandHelpShortCircuits(t *testing.T) {
 				}
 				if !strings.Contains(out.String(), "Usage:") {
 					t.Fatalf("help output missing usage line: %q", out.String())
+				}
+			})
+		}
+	}
+}
+
+func TestAdoptHelpJSONEnvelope(t *testing.T) {
+	for _, cmd := range []string{"adopt", "import"} {
+		for _, helpFlag := range []string{"--help", "-h"} {
+			t.Run(cmd+" "+helpFlag, func(t *testing.T) {
+				var out, errOut bytes.Buffer
+				if code := Main([]string{cmd, helpFlag, "--json"}, &out, &errOut); code != ExitOK {
+					t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+				}
+				envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+				if envelope.Version != 1 || envelope.Command != "adopt" || len(envelope.Plan) != 0 ||
+					len(envelope.Results) != 0 || len(envelope.Errors) != 0 || errOut.Len() != 0 {
+					t.Errorf("help envelope = %+v, stderr = %q", envelope, errOut.String())
 				}
 			})
 		}

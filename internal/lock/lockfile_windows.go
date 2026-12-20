@@ -10,9 +10,6 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-// errHeld is returned when another process holds the lockfile.
-var errHeld = errors.New("another unpx process is running (lock file held)")
-
 // Acquire takes the lockfile for path (path + ".lock") with a non-blocking
 // LockFileEx and returns a release function (SPEC.md, Concurrency).
 func Acquire(path string) (func(), error) {
@@ -32,7 +29,7 @@ func Acquire(path string) (func(), error) {
 	if err != nil {
 		_ = f.Close()
 		if errors.Is(err, windows.ERROR_LOCK_VIOLATION) || errors.Is(err, windows.ERROR_IO_PENDING) {
-			return nil, errHeld
+			return nil, ErrHeld
 		}
 		return nil, fmt.Errorf("LockFileEx: %w", err)
 	}

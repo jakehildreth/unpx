@@ -226,10 +226,15 @@ func updateScope(global bool, opts *updateOptions, out io.Writer, checkOnly bool
 			continue
 		}
 		_, _ = fmt.Fprintf(out, "Updating %s…\n", name)
-		if err := reinstallSkill(name, entry, fetchedRoot, storeDir, global); err != nil {
+		agentHashes, err := reinstallSkill(name, entry, fetchedRoot, storeDir, global)
+		if err != nil {
 			return outdated, fmt.Errorf("update %s: %w", name, err)
 		}
 		entry.ComputedHash = newHash
+		if entry.SourceType != string(source.TypeLocal) {
+			entry.RemoteHash = newHash
+		}
+		entry.AgentHashes = agentHashes
 		lk.Skills[name] = entry
 		if err := lock.Write(lp, lk); err != nil {
 			return outdated, err
@@ -304,43 +309,55 @@ func checkSkillForUpdate(name string, entry lock.Entry, storeDir string) (change
 
 // reinstallSkill replaces the store entry and re-links every agent dir per
 // the lock entry's recorded mode (copies stay copies).
-func reinstallSkill(name string, entry lock.Entry, fetchedRoot, storeDir string, global bool) error {
+func reinstallSkill(name string, entry lock.Entry, fetchedRoot, storeDir string, global bool) (map[string]string, error) {
 	storePath := filepath.Join(storeDir, name)
 
 	// Stage, rename into place (Failure Atomicity).
 	if err := os.MkdirAll(storeDir, 0o755); err != nil {
-		return err
+		return nil, err
 	}
 	tmp, err := os.MkdirTemp(storeDir, ".staging-*")
 	if err != nil {
-		return fmt.Errorf("create staging dir: %w", err)
+		return nil, fmt.Errorf("create staging dir: %w", err)
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 	if err := copyTreeForAdd(fetchedRoot, tmp); err != nil {
-		return fmt.Errorf("stage skill: %w", err)
+		return nil, fmt.Errorf("stage skill: %w", err)
 	}
 	if err := os.RemoveAll(storePath); err != nil {
-		return err
+		return nil, err
 	}
 	if err := os.Rename(tmp, storePath); err != nil {
-		return fmt.Errorf("rename staged skill into place: %w", err)
+		return nil, fmt.Errorf("rename staged skill into place: %w", err)
 	}
 
 	mode := link.ModeSymlink
 	if entry.Mode == lock.ModeCopy {
 		mode = link.ModeCopy
 	}
+	agentHashes := make(map[string]string)
 	for _, agent := range entry.Agents {
 		agentDir, err := agentSkillsDir(agent, global)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		target := filepath.Join(agentDir, name)
-		if _, err := link.Install(storePath, storePath, target, mode); err != nil {
-			return fmt.Errorf("re-link for %s: %w", agent, err)
+		res, err := link.Install(storePath, storePath, target, mode)
+		if err != nil {
+			return nil, fmt.Errorf("re-link for %s: %w", agent, err)
+		}
+		agentHash, independent, err := hashIndependentAgentResult(res)
+		if err != nil {
+			return nil, fmt.Errorf("hash agent copy for %s: %w", agent, err)
+		}
+		if independent {
+			agentHashes[agent] = agentHash
 		}
 	}
-	return nil
+	if len(agentHashes) == 0 {
+		return nil, nil
+	}
+	return agentHashes, nil
 }
 
 // upstreamOwnedNames returns the skill names the upstream locks (global or

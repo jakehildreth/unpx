@@ -7,6 +7,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -485,5 +486,8 @@ func TestGitURLNotSupported(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not yet supported") {
 		t.Errorf("error should say not yet supported, got: %v", err)
+	}
+	if !errors.Is(err, ErrGitNotSupported) {
+		t.Errorf("generic git error = %v, want ErrGitNotSupported", err)
 	}
 }

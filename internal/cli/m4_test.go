@@ -237,6 +237,44 @@ func TestUpdateCopyStaysCopy(t *testing.T) {
 	}
 }
 
+func TestUpdateCopyRecordsFilteredAgentHash(t *testing.T) {
+	proj := setupUpdateProject(t, "copy", []string{"claude-code"})
+	changed := "---\nname: pdf\ndescription: v2\n---\n\n# v2\n"
+	payload := tarGzForAdd(t, "repo-main", map[string]string{
+		"SKILL.md":                  changed,
+		"node_modules/pkg/index.js": "excluded from agent copies",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	defer stubFetchClient(srv)()
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	adopted, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	canonicalHash, err := computeHash(filepath.Join(proj, ".agents", "skills", "pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentHash, err := computeHash(filepath.Join(proj, ".claude", "skills", "pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := adopted.Skills["pdf"]
+	if entry.ComputedHash != canonicalHash || entry.RemoteHash != canonicalHash {
+		t.Errorf("updated canonical baselines = %+v, canonical %q", entry, canonicalHash)
+	}
+	if entry.AgentHashes["claude-code"] != agentHash || agentHash == canonicalHash {
+		t.Errorf("updated agent baseline = %q, actual %q, canonical %q", entry.AgentHashes["claude-code"], agentHash, canonicalHash)
+	}
+}
+
 // TestUpdateSkillFilter verifies positional skill names limit the update.
 func TestUpdateSkillFilter(t *testing.T) {
 	setupUpdateProject(t, "symlink", []string{"claude-code"})

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
 
 	"golang.org/x/term"
 )
@@ -48,15 +49,17 @@ func Main(argv []string, out, errOut io.Writer) int {
 		return ExitUsage
 	}
 
-	// Logo on every interactive run; suppressed when output is piped so
-	// machine-readable output (e.g. list --json) stays clean.
-	if f, ok := out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
-		printLogo(out)
-	}
-
 	cmd := argv[0]
 	if canonical, ok := aliases[cmd]; ok {
 		cmd = canonical
+	}
+
+	// Logo on interactive runs except adoption, whose plan and JSON envelopes
+	// must not gain incidental stdout.
+	if cmd != "adopt" && cmd != "import" {
+		if f, ok := out.(*os.File); ok && term.IsTerminal(int(f.Fd())) {
+			printLogo(out)
+		}
 	}
 
 	// Subcommand --help / -h short-circuits before dispatch so that e.g.
@@ -64,6 +67,9 @@ func Main(argv []string, out, errOut io.Writer) int {
 	// flow (upstream cli.ts @ 57217cf pre-dispatch check).
 	if cmd != "--help" && cmd != "-h" && cmd != "--version" && cmd != "-v" &&
 		containsHelpFlag(argv[1:]) {
+		if (cmd == "adopt" || cmd == "import") && slices.Contains(argv[1:], "--json") {
+			return finishAdoptEmpty(true, out)
+		}
 		if cmd == "remove" {
 			_, _ = fmt.Fprint(out, removeHelp)
 		} else {
@@ -97,8 +103,8 @@ func Main(argv []string, out, errOut io.Writer) int {
 		return runUse(argv[1:], out, errOut)
 	case "init":
 		return runInit(argv[1:], out, errOut)
-	case "import":
-		return runImport(argv[1:], out, errOut)
+	case "adopt", "import":
+		return runAdopt(argv[1:], out, errOut)
 	default:
 		_, _ = fmt.Fprintf(errOut, "unknown command %q: usage is unpx skills <command>\n", cmd)
 		return ExitUsage
@@ -124,7 +130,7 @@ Commands:
   find      Search skills.sh (aliases: search, f, s)
   use       Run a skill with an agent
   init      Scaffold a SKILL.md
-  import    Import upstream npx skills installs
+  adopt     Adopt npx and canonical untracked skills (alias: import)
   help      Show this help
   version   Show the version
 `

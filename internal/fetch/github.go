@@ -60,7 +60,11 @@ func GitHubArchive(ownerRepo, ref string, opts Options) (*Result, error) {
 	if ref == "" {
 		ref = "HEAD"
 	}
-	url := fmt.Sprintf("https://codeload.github.com/%s/tar.gz/%s", ownerRepo, ref)
+	base := os.Getenv("UNPX_GITHUB_ARCHIVE_BASE_URL")
+	if base == "" {
+		base = "https://codeload.github.com"
+	}
+	url := fmt.Sprintf("%s/%s/tar.gz/%s", strings.TrimRight(base, "/"), ownerRepo, ref)
 	return downloadWithAuth(url, opts)
 }
 

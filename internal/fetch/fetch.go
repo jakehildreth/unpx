@@ -60,7 +60,8 @@ const (
 	fetchTimeout            = 30 * time.Second
 )
 
-var errGitNotSupported = errors.New("generic git URLs are not yet supported (go-git fallback pending)")
+// ErrGitNotSupported reports a generic git URL until the go-git fallback lands.
+var ErrGitNotSupported = errors.New("generic git URLs are not yet supported (go-git fallback pending)")
 
 // httpClient is a seam for tests to control redirects/transport.
 var httpClient = &http.Client{Timeout: fetchTimeout}
@@ -85,7 +86,7 @@ func download(url string, opts Options, authHeader string) (*Result, error) {
 	limits := resolveLimits(opts)
 
 	if strings.HasSuffix(url, ".git") && !isHostedArtifact(url) {
-		return nil, errGitNotSupported
+		return nil, ErrGitNotSupported
 	}
 
 	tempDir, err := os.MkdirTemp("", "skills-download-")

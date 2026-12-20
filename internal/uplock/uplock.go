@@ -1,9 +1,8 @@
-// Package uplock reads the upstream (npx skills) lock files, read-only.
-// unpx never writes these files: upstream silently clears its global lock on
-// an invalid or old format, so a write could erase a user's install records
-// without warning (SPEC.md, Decision 3). Unknown fields are ignored on read
-// for forward compatibility; unknown schema versions are a hard error, never
-// silent (SPEC.md, M6 import rule).
+// Package uplock reads upstream (npx skills) lock files and provides the
+// adoption-only raw-preserving writer. All other commands remain read-only:
+// upstream silently clears its global lock on an invalid or old format, so
+// adoption retains unrelated records and unknown fields (SPEC.md, Decision 3).
+// Unknown schema versions are a hard error, never silent.
 //
 // Schemas follow vendored upstream sources: global src/skill-lock.ts (v3),
 // project src/local-lock.ts (v1 and v2).
@@ -86,6 +85,24 @@ func GlobalLockPath() (string, error) {
 	return filepath.Join(home, ".agents", ".skill-lock.json"), nil
 }
 
+func validateGlobalVersion(path string, version int) error {
+	if version != GlobalCurrentVersion {
+		return fmt.Errorf(
+			"upstream global lock %s has version %d; unpx reads version %d (unknown versions are never migrated silently)",
+			path, version, GlobalCurrentVersion)
+	}
+	return nil
+}
+
+func validateProjectVersion(path string, version int) error {
+	if version != 1 && version != ProjectCurrentVersion {
+		return fmt.Errorf(
+			"upstream project lock %s has version %d; unpx reads versions 1 and %d (unknown versions are never migrated silently)",
+			path, version, ProjectCurrentVersion)
+	}
+	return nil
+}
+
 // ReadGlobal parses an upstream global lock at path. A missing file yields an
 // empty structure (upstream behavior). An unknown schema version is an error.
 func ReadGlobal(path string) (*GlobalFile, error) {
@@ -102,10 +119,8 @@ func ReadGlobal(path string) (*GlobalFile, error) {
 	if err := json.Unmarshal(data, &probe); err != nil {
 		return nil, fmt.Errorf("parse upstream global lock %s: %w", path, err)
 	}
-	if probe.Version != GlobalCurrentVersion {
-		return nil, fmt.Errorf(
-			"upstream global lock %s has version %d; unpx reads version %d (unknown versions are never migrated silently)",
-			path, probe.Version, GlobalCurrentVersion)
+	if err := validateGlobalVersion(path, probe.Version); err != nil {
+		return nil, err
 	}
 	var f GlobalFile
 	if err := json.Unmarshal(data, &f); err != nil {
@@ -134,12 +149,8 @@ func ReadProject(path string) (*ProjectFile, error) {
 	if err := json.Unmarshal(data, &probe); err != nil {
 		return nil, fmt.Errorf("parse upstream project lock %s: %w", path, err)
 	}
-	switch probe.Version {
-	case 1, ProjectCurrentVersion:
-	default:
-		return nil, fmt.Errorf(
-			"upstream project lock %s has version %d; unpx reads versions 1 and %d (unknown versions are never migrated silently)",
-			path, probe.Version, ProjectCurrentVersion)
+	if err := validateProjectVersion(path, probe.Version); err != nil {
+		return nil, err
 	}
 	var f ProjectFile
 	if err := json.Unmarshal(data, &f); err != nil {

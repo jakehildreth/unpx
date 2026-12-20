@@ -247,6 +247,52 @@ func TestAddEndToEnd(t *testing.T) {
 	if !strings.Contains(string(lockData), `"claude-code"`) {
 		t.Errorf("lock missing agent: %s", lockData)
 	}
+	adopted, err := lockReadForTest(filepath.Join(tmp, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := adopted.Skills["pdf"]
+	if adopted.Version != 2 || entry.ComputedHash == "" || entry.RemoteHash != entry.ComputedHash || len(entry.AgentHashes) != 0 {
+		t.Errorf("remote v2 baselines = %+v", entry)
+	}
+}
+
+func TestAddCopyModeRecordsIndependentAgentBaseline(t *testing.T) {
+	payload := tarGzForAdd(t, "repo-main", map[string]string{
+		"SKILL.md":                  testSkillMD,
+		"node_modules/pkg/index.js": "excluded from agent copies",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	defer stubHTTPClient(srv)()
+	tmp := t.TempDir()
+	chdir(t, tmp)
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"add", "-y", "--copy", "-a", "claude-code", "owner/repo"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+	}
+	adopted, err := lockReadForTest(filepath.Join(tmp, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := adopted.Skills["pdf"]
+	canonicalHash, err := computeHash(filepath.Join(tmp, ".agents", "skills", "pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentHash, err := computeHash(filepath.Join(tmp, ".claude", "skills", "pdf"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if entry.RemoteHash != entry.ComputedHash || entry.ComputedHash != canonicalHash {
+		t.Errorf("copy canonical baselines = %+v, canonical hash %q", entry, canonicalHash)
+	}
+	if entry.AgentHashes["claude-code"] != agentHash || agentHash == canonicalHash {
+		t.Errorf("copy agent baseline = %q, actual %q, canonical %q", entry.AgentHashes["claude-code"], agentHash, canonicalHash)
+	}
 }
 
 func TestAddArchiveExtractionConfirmation(t *testing.T) {
@@ -528,6 +574,13 @@ func TestAddLocalLinkMode(t *testing.T) {
 	}
 	if !strings.Contains(string(lockData), `"mode":"link"`) {
 		t.Errorf("lock should record link mode: %s", lockData)
+	}
+	adopted, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adopted.Version != 2 || adopted.Skills["pdf"].ComputedHash == "" || adopted.Skills["pdf"].RemoteHash != "" {
+		t.Errorf("local v2 baselines = %+v", adopted.Skills["pdf"])
 	}
 	// Canonical entry is a link back to the source (symlink on Unix,
 	// junction on Windows — os.Lstat does not flag junctions as symlinks

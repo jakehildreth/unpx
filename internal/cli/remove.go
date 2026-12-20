@@ -229,8 +229,14 @@ func runRemoveFlow(opts *removeOptions, out io.Writer) error {
 			_, _ = fmt.Fprintf(out, "removed %s\n", name)
 		} else {
 			// Partial: keep the store copy and lock entry, minus the agents
-			// whose links were removed.
+			// whose installations and independent-copy baselines were removed.
 			entry.Agents = subtract(entry.Agents, agentsToClean)
+			for _, agent := range agentsToClean {
+				delete(entry.AgentHashes, agent)
+			}
+			if len(entry.AgentHashes) == 0 {
+				entry.AgentHashes = nil
+			}
 			lk.Skills[name] = entry
 			_, _ = fmt.Fprintf(out, "removed %s from %s (kept for %s)\n",
 				name, strings.Join(agentsToClean, ", "), strings.Join(entry.Agents, ", "))
