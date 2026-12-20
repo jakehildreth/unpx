@@ -15,6 +15,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"unpx/internal/fetch"
 )
 
 const testSkillMD = `---
@@ -245,6 +246,114 @@ func TestAddEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(string(lockData), `"claude-code"`) {
 		t.Errorf("lock missing agent: %s", lockData)
+	}
+}
+
+func TestAddArchiveExtractionConfirmation(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		approve bool
+	}{
+		{name: "approved", approve: true},
+		{name: "cancelled"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := tarGzForAdd(t, "repo-main", map[string]string{
+				"SKILL.md":    testSkillMD,
+				"support.txt": "second",
+			})
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write(payload)
+			}))
+			defer srv.Close()
+			restoreHTTP := stubHTTPClient(srv)
+			defer restoreHTTP()
+
+			tmp := t.TempDir()
+			origWd, _ := os.Getwd()
+			if err := os.Chdir(tmp); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = os.Chdir(origWd) }()
+			t.Setenv("SKILLS_EXTRACT_MAX_FILES", "1")
+
+			originalOptions := sourceFetchOptions
+			sourceFetchOptions = func() fetch.Options {
+				return fetch.Options{ConfirmExtraction: func(message string, initial bool) (bool, error) {
+					for _, want := range []string{"2 entries", "73 uncompressed bytes"} {
+						if !strings.Contains(message, want) {
+							t.Errorf("confirmation %q does not contain %q", message, want)
+						}
+					}
+					if initial {
+						t.Error("confirmation must default to cancellation")
+					}
+					return tt.approve, nil
+				}}
+			}
+			defer func() { sourceFetchOptions = originalOptions }()
+
+			var out, errOut bytes.Buffer
+			code := Main([]string{"add", "-y", "-a", "claude-code", "owner/repo"}, &out, &errOut)
+			if !tt.approve {
+				if code != ExitError || !strings.Contains(errOut.String(), "archive extraction cancelled") {
+					t.Fatalf("exit = %d, stderr = %q; want cancellation", code, errOut.String())
+				}
+				if _, err := os.Stat(filepath.Join(tmp, "unpx-lock.json")); !os.IsNotExist(err) {
+					t.Errorf("cancelled installation wrote a lock: %v", err)
+				}
+				if _, err := os.Stat(filepath.Join(tmp, ".agents", "skills", "pdf")); !os.IsNotExist(err) {
+					t.Errorf("cancelled installation wrote a skill: %v", err)
+				}
+				return
+			}
+			if code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			for _, name := range []string{"SKILL.md", "support.txt"} {
+				if _, err := os.Stat(filepath.Join(tmp, ".agents", "skills", "pdf", name)); err != nil {
+					t.Errorf("approved installation missing %s: %v", name, err)
+				}
+			}
+		})
+	}
+}
+
+func TestAddYesDoesNotBypassNoninteractiveArchiveRejection(t *testing.T) {
+	payload := tarGzForAdd(t, "repo-main", map[string]string{
+		"SKILL.md":    testSkillMD,
+		"support.txt": "second",
+	})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write(payload)
+	}))
+	defer srv.Close()
+	restoreHTTP := stubHTTPClient(srv)
+	defer restoreHTTP()
+
+	tmp := t.TempDir()
+	origWd, _ := os.Getwd()
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chdir(origWd) }()
+	t.Setenv("SKILLS_EXTRACT_MAX_FILES", "1")
+	originalOptions := sourceFetchOptions
+	sourceFetchOptions = func() fetch.Options { return fetch.Options{} }
+	defer func() { sourceFetchOptions = originalOptions }()
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"add", "-y", "-a", "claude-code", "owner/repo"}, &out, &errOut)
+	if code != ExitError {
+		t.Fatalf("exit = %d, want %d", code, ExitError)
+	}
+	for _, want := range []string{"2 entries", "73 uncompressed bytes", "interactive confirmation required"} {
+		if !strings.Contains(errOut.String(), want) {
+			t.Errorf("stderr %q does not contain %q", errOut.String(), want)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(tmp, "unpx-lock.json")); !os.IsNotExist(err) {
+		t.Errorf("rejected installation wrote a lock: %v", err)
 	}
 }
 

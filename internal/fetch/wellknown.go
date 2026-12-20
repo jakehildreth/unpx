@@ -366,7 +366,7 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 		return &Result{RootDir: skillDir, TempDir: tempDir, Kind: KindSkillMD}, nil
 	}
 
-	ok, err := checkArchiveLimits(artifact, lim)
+	extractLimits, ok, err := archiveExtractionLimits(artifact, opts, lim)
 	if err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, fmt.Errorf("measure well-known archive: %w", err)
@@ -381,7 +381,7 @@ func fetchArtifactSkill(e WellKnownEntry, opts Options) (*Result, error) {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}
-	if _, err := tryExtractArchive(artifact, extractDir, lim); err != nil {
+	if _, err := tryExtractArchive(artifact, extractDir, extractLimits); err != nil {
 		_ = os.RemoveAll(tempDir)
 		return nil, err
 	}

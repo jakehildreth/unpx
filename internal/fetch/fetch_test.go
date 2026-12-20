@@ -47,13 +47,24 @@ func (t *tarWriter) close(tb testing.TB) {
 	}
 }
 
-// zipArchive builds a zip containing name→content files under a top dir.
+// zipArchive builds a deflated zip containing name→content files under a top dir.
 func zipArchive(t *testing.T, top string, files map[string]string) []byte {
+	t.Helper()
+	return zipArchiveWithMethod(t, top, files, zip.Deflate)
+}
+
+// storedZipArchive builds an uncompressed zip for checksum failure tests.
+func storedZipArchive(t *testing.T, top string, files map[string]string) []byte {
+	t.Helper()
+	return zipArchiveWithMethod(t, top, files, zip.Store)
+}
+
+func zipArchiveWithMethod(t *testing.T, top string, files map[string]string, method uint16) []byte {
 	t.Helper()
 	var buf bytes.Buffer
 	w := zip.NewWriter(&buf)
 	for name, content := range files {
-		f, err := w.Create(top + "/" + name)
+		f, err := w.CreateHeader(&zip.FileHeader{Name: top + "/" + name, Method: method})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -201,6 +212,79 @@ func TestDownloadOverByteMeasurementError(t *testing.T) {
 		if !strings.Contains(err.Error(), want) {
 			t.Errorf("error %q does not contain %q", err, want)
 		}
+	}
+}
+
+func TestDownloadArchiveExtractionConfirmation(t *testing.T) {
+	files := map[string]string{"SKILL.md": skillMD, "second.txt": "second"}
+	tests := []struct {
+		name         string
+		payload      []byte
+		approve      bool
+		wantErr      string
+		wantCallback bool
+	}{
+		{name: "approved", payload: zipArchive(t, "repo-main", files), approve: true, wantCallback: true},
+		{name: "cancelled by default", payload: zipArchive(t, "repo-main", files), wantErr: "archive extraction cancelled", wantCallback: true},
+		{name: "corrupt after approval", payload: storedZipArchive(t, "repo-main", files), approve: true, wantErr: "checksum", wantCallback: true},
+		{name: "unsafe path", payload: zipArchive(t, "repo-main", map[string]string{"SKILL.md": skillMD, "../escape": "bad"}), wantErr: "unsafe path"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			payload := append([]byte(nil), tt.payload...)
+			if tt.name == "corrupt after approval" {
+				index := bytes.Index(payload, []byte("second.txtsecond"))
+				if index < 0 {
+					t.Fatal("stored file content not found")
+				}
+				payload[index+len("second.txt")] ^= 0xff
+			}
+			tempRoot := t.TempDir()
+			t.Setenv("TMPDIR", tempRoot)
+			srv := servePayload(t, payload)
+			callbackCalled := false
+
+			got, err := Download(srv.URL, Options{
+				ExtractMaxFiles: 1,
+				ConfirmExtraction: func(message string, initial bool) (bool, error) {
+					callbackCalled = true
+					for _, want := range []string{"2 entries", "73 uncompressed bytes"} {
+						if !strings.Contains(message, want) {
+							t.Errorf("confirmation %q does not contain %q", message, want)
+						}
+					}
+					if initial {
+						t.Error("confirmation must default to cancellation")
+					}
+					return tt.approve, nil
+				},
+			})
+			if callbackCalled != tt.wantCallback {
+				t.Errorf("confirmation called = %v, want %v", callbackCalled, tt.wantCallback)
+			}
+			if tt.wantErr != "" {
+				if err == nil || !strings.Contains(err.Error(), tt.wantErr) {
+					t.Fatalf("error = %v, want %q", err, tt.wantErr)
+				}
+				entries, readErr := os.ReadDir(tempRoot)
+				if readErr != nil {
+					t.Fatal(readErr)
+				}
+				if len(entries) != 0 {
+					t.Errorf("failed extraction left files behind: %v", entries)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("Download: %v", err)
+			}
+			defer func() { _ = os.RemoveAll(got.TempDir) }()
+			for _, name := range []string{"SKILL.md", "second.txt"} {
+				if _, statErr := os.Stat(filepath.Join(got.RootDir, name)); statErr != nil {
+					t.Errorf("approved extraction missing %s: %v", name, statErr)
+				}
+			}
+		})
 	}
 }
 

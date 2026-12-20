@@ -21,6 +21,8 @@ import (
 	"unpx/internal/lock"
 	"unpx/internal/prompt"
 	"unpx/internal/source"
+
+	"golang.org/x/term"
 )
 
 // addOptions carries the parsed `add` flags (upstream cli-args.ts).
@@ -205,6 +207,15 @@ type fetchedSource struct {
 	result *fetch.Result
 }
 
+// sourceFetchOptions enables archive confirmation only for an interactive
+// terminal. Installation flags such as -y do not bypass this safety prompt.
+var sourceFetchOptions = func() fetch.Options {
+	if !term.IsTerminal(int(os.Stdin.Fd())) {
+		return fetch.Options{}
+	}
+	return fetch.Options{ConfirmExtraction: prompt.NewPicker().Confirm}
+}
+
 // fetchSource parses and fetches the source string.
 func fetchSource(input string) (*fetchedSource, error) {
 	src, err := source.Parse(input, source.Options{})
@@ -218,14 +229,14 @@ func fetchSource(input string) (*fetchedSource, error) {
 		if ownerRepo == "" {
 			return nil, fmt.Errorf("cannot derive owner/repo from %q", src.URL)
 		}
-		res, err := fetch.GitHubArchive(ownerRepo, src.Ref, fetch.Options{})
+		res, err := fetch.GitHubArchive(ownerRepo, src.Ref, sourceFetchOptions())
 		if err != nil {
 			return nil, err
 		}
 		return &fetchedSource{src: src, result: res}, nil
 
 	case source.TypeDownload:
-		res, err := fetch.Download(src.URL, fetch.Options{})
+		res, err := fetch.Download(src.URL, sourceFetchOptions())
 		if err != nil {
 			return nil, err
 		}
