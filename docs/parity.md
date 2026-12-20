@@ -83,15 +83,20 @@ Behavior notes:
 |---|---|---|
 | `-g` / `--global` | implemented | |
 | `--json` | implemented | shape mirrors upstream list.ts plus `managedBy` |
-| `-a` / `--agent` | implemented | filters unpx skills to those installed for the agent |
+| `-a` / `--agent` | implemented | filters canonical and agent-specific discovery before deduplication; selected paths and associations win, and missing entries are suppressed |
 
 Behavior notes:
 
-- Discovery starts with valid skills in the canonical on-disk store. Independent
-  correlation with the unpx and upstream locks produces Tracked, Missing, and
-  Untracked text groups. Dual-tracked skills repeat under the `unpx` and `npx`
-  subsections. JSON emits one row per tracking relationship and includes the
-  `managedBy` field; untracked rows use null lock metadata.
+- Discovery starts with valid skills in the canonical on-disk store and every
+  known agent-specific directory, whether or not the agent is detected. Copies
+  and symlinks deduplicate by normalized identity; canonical paths win, then the
+  first agent path in deterministic order. Global environment defaults anchor at
+  home, OpenClaw uses upstream pick-existing paths, and Universal filtering reads
+  the canonical directory. JSON retains discovered agent associations.
+- Independent correlation with the unpx and upstream locks produces Tracked,
+  Missing, and Untracked text groups. Dual-tracked skills repeat under the `unpx`
+  and `npx` subsections. JSON emits one row per tracking relationship and includes
+  the `managedBy` field; untracked rows use null lock metadata.
 - `status: missing` identifies lock entries absent from disk. Installed rows
   omit `status`; tracked/untracked/modified status values are not implemented.
 

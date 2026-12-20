@@ -171,7 +171,7 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 		return err
 	}
 
-	discovered, err := discoverCanonicalSkills(storeDir, scope)
+	discovered, err := discoverListSkills(storeDir, scope, opts.global, opts.agent)
 	if err != nil {
 		return err
 	}
@@ -182,36 +182,46 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 		relationships := 0
 		if key, e, ok := findListLock(unpxLocks, skill.Name); ok {
 			matchedUnpx[key] = true
-			if len(opts.agent) == 0 || len(intersect(e.Agents, opts.agent)) > 0 {
-				e.Name, e.Path = skill.Name, skill.Path
-				tracked = append(tracked, e)
-				relationships++
+			e.Name, e.Path = skill.Name, skill.Path
+			if len(opts.agent) > 0 {
+				e.Agents = mergeListAgents(nil, skill.Agents)
+			} else {
+				e.Agents = mergeListAgents(e.Agents, skill.Agents)
 			}
+			tracked = append(tracked, e)
+			relationships++
 		}
 		if key, e, ok := findListLock(npxLocks, skill.Name); ok {
 			matchedNpx[key] = true
 			e.Name, e.Path = skill.Name, skill.Path
+			if len(opts.agent) > 0 {
+				e.Agents = mergeListAgents(nil, skill.Agents)
+			} else {
+				e.Agents = mergeListAgents(e.Agents, skill.Agents)
+			}
 			tracked = append(tracked, e)
 			relationships++
 		}
-		if relationships == 0 && len(opts.agent) == 0 {
+		if relationships == 0 {
 			untracked = append(untracked, skill)
 		}
 	}
 
-	for key, e := range unpxLocks {
-		if matchedUnpx[key] || (len(opts.agent) > 0 && len(intersect(e.Agents, opts.agent)) == 0) {
-			continue
+	if len(opts.agent) == 0 {
+		for key, e := range unpxLocks {
+			if matchedUnpx[key] {
+				continue
+			}
+			e.Status = "missing"
+			missing = append(missing, e)
 		}
-		e.Status = "missing"
-		missing = append(missing, e)
-	}
-	for key, e := range npxLocks {
-		if matchedNpx[key] {
-			continue
+		for key, e := range npxLocks {
+			if matchedNpx[key] {
+				continue
+			}
+			e.Status = "missing"
+			missing = append(missing, e)
 		}
-		e.Status = "missing"
-		missing = append(missing, e)
 	}
 
 	sortListEntries(tracked)
@@ -239,41 +249,221 @@ func runListFlow(opts *listOptions, out io.Writer) error {
 	return nil
 }
 
-// discoverCanonicalSkills returns valid skills in the canonical store. A
-// directory without readable string name and description frontmatter is not a skill.
-func discoverCanonicalSkills(storeDir, scope string) ([]listEntry, error) {
-	dirs, err := os.ReadDir(storeDir)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, fmt.Errorf("read skills directory: %w", err)
+// listAgentSkillsDir keeps list-only upstream path semantics out of the shared
+// resolver used by state-changing commands.
+func listAgentSkillsDir(name string, global bool) (string, error) {
+	if !global {
+		return agentSkillsDir(name, false)
 	}
-	seen := make(map[string]bool)
+	return expandListPathTemplate(agents.Table[name].GlobalSkillsDir), nil
+}
+
+// expandListPathTemplate expands list discovery templates with upstream envHome
+// and OpenClaw pick-existing behavior.
+func expandListPathTemplate(t string) string {
+	home, _ := os.UserHomeDir()
+	configHome := strings.TrimSpace(getenv("XDG_CONFIG_HOME"))
+	if configHome == "" && home != "" {
+		configHome = filepath.Join(home, ".config")
+	}
+
+	r := strings.NewReplacer("{home}", home, "{configHome}", configHome)
+	t = r.Replace(t)
+
+	// Choose the first path whose parent exists, or the first path when none exists.
+	for {
+		start := strings.Index(t, "{pickExisting:")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(t[start:], "}")
+		if end < 0 {
+			break
+		}
+		end += start
+		choices := strings.Split(t[start+len("{pickExisting:"):end], "|")
+		selected := choices[0]
+		for _, choice := range choices {
+			if _, err := os.Stat(filepath.Dir(choice)); err == nil {
+				selected = choice
+				break
+			}
+		}
+		t = t[:start] + selected + t[end+1:]
+	}
+
+	// An unset variable anchors a relative fallback at HOME. Explicit values remain unchanged.
+	for {
+		start := strings.Index(t, "{env:")
+		if start < 0 {
+			break
+		}
+		end := strings.Index(t[start:], "}")
+		if end < 0 {
+			break
+		}
+		end += start
+		inner := t[start+5 : end]
+		name, def, _ := strings.Cut(inner, "|")
+		val := strings.TrimSpace(getenv(name))
+		if val == "" {
+			val = def
+			if !filepath.IsAbs(val) {
+				val = filepath.Join(home, val)
+			}
+		}
+		t = t[:start] + val + t[end+1:]
+	}
+	return filepath.FromSlash(t)
+}
+
+// listDiscoveryIncludesCanonical applies canonical readership before discovery.
+func listDiscoveryIncludesCanonical(global bool, filters []string) bool {
+	if len(filters) == 0 {
+		return true
+	}
+	for _, name := range filters {
+		agent := agents.Table[name]
+		if global && listAgentReadsCanonicalGlobal(agent) {
+			return true
+		}
+		if !global && agent.SkillsDir == ".agents/skills" {
+			return true
+		}
+	}
+	return false
+}
+
+// listAgentReadsCanonicalGlobal mirrors upstream readsCanonicalGlobally and
+// getAgentBaseDir rather than relying on the configured output directory.
+func listAgentReadsCanonicalGlobal(agent agents.Agent) bool {
+	if agent.GlobalSkillsDir == "" || !agent.GlobalReadsCanonical {
+		return false
+	}
+	return agent.SkillsDir == ".agents/skills" || agent.GlobalSkillsDir == ".agents/skills" ||
+		agent.GlobalSkillsDir == "{home}/.agents/skills"
+}
+
+// discoverListSkills scans selected canonical and agent-specific directories
+// before deduplication. Canonical paths win; agent paths use deterministic order.
+func discoverListSkills(storeDir, scope string, global bool, filters []string) ([]listEntry, error) {
+	agentDirs, err := listAgentDirectories(global, storeDir, filters)
+	if err != nil {
+		return nil, err
+	}
+	type discoveryScope struct {
+		path      string
+		agents    []string
+		canonical bool
+	}
+	var scopes []discoveryScope
+	if listDiscoveryIncludesCanonical(global, filters) {
+		scopes = append(scopes, discoveryScope{path: storeDir, canonical: true})
+	}
+	for _, path := range sortedListAgentDirectories(agentDirs) {
+		scopes = append(scopes, discoveryScope{path: path, agents: agentDirs[path]})
+	}
+
+	seen := make(map[string]int)
 	var skills []listEntry
-	for _, dir := range dirs {
-		path := filepath.Join(storeDir, dir.Name())
-		skillFile, ok := findListSkillFile(path)
-		if !ok {
-			continue
-		}
-		data, err := os.ReadFile(skillFile)
+	for _, discovery := range scopes {
+		dirs, err := os.ReadDir(discovery.path)
 		if err != nil {
-			continue
+			if os.IsNotExist(err) || !discovery.canonical {
+				continue
+			}
+			return nil, fmt.Errorf("read skills directory: %w", err)
 		}
-		name, ok := parseListSkillDefinition(string(data))
-		if !ok {
-			continue
+		for _, dir := range dirs {
+			path := filepath.Join(discovery.path, dir.Name())
+			skillFile, ok := findListSkillFile(path)
+			if !ok {
+				continue
+			}
+			data, err := os.ReadFile(skillFile)
+			if err != nil {
+				continue
+			}
+			name, ok := parseListSkillDefinition(string(data))
+			if !ok {
+				continue
+			}
+			identity := normalizeListSkillIdentity(name)
+			if index, duplicate := seen[identity]; duplicate {
+				skills[index].Agents = mergeListAgents(skills[index].Agents, discovery.agents)
+				continue
+			}
+			seen[identity] = len(skills)
+			skills = append(skills, listEntry{
+				Name: name, Path: path, Scope: scope, Agents: mergeListAgents(nil, discovery.agents),
+			})
 		}
-		identity := normalizeListSkillIdentity(name)
-		if seen[identity] {
-			continue
-		}
-		seen[identity] = true
-		skills = append(skills, listEntry{Name: name, Path: path, Scope: scope, Agents: []string{}})
 	}
 	sortListEntries(skills)
 	return skills, nil
+}
+
+// listAgentDirectories resolves selected agent directories without requiring
+// agent detection. Existing directories are scanned later, matching upstream.
+func listAgentDirectories(global bool, canonicalDir string, filters []string) (map[string][]string, error) {
+	names := filters
+	if len(names) == 0 {
+		for name := range agents.Table {
+			names = append(names, name)
+		}
+	}
+	dirs := make(map[string][]string)
+	for _, name := range names {
+		agent := agents.Table[name]
+		if global && agent.GlobalSkillsDir == "" {
+			continue
+		}
+		path, err := listAgentSkillsDir(name, global)
+		if err != nil {
+			return nil, err
+		}
+		if !filepath.IsAbs(path) {
+			absolute, err := filepath.Abs(path)
+			if err != nil {
+				return nil, err
+			}
+			path = absolute
+		}
+		path = filepath.Clean(path)
+		if path == filepath.Clean(canonicalDir) {
+			continue
+		}
+		dirs[path] = append(dirs[path], name)
+	}
+	for path := range dirs {
+		sort.Strings(dirs[path])
+	}
+	return dirs, nil
+}
+
+func sortedListAgentDirectories(dirs map[string][]string) []string {
+	paths := make([]string, 0, len(dirs))
+	for path := range dirs {
+		paths = append(paths, path)
+	}
+	sort.Strings(paths)
+	return paths
+}
+
+func mergeListAgents(left, right []string) []string {
+	unique := make(map[string]bool, len(left)+len(right))
+	for _, name := range left {
+		unique[name] = true
+	}
+	for _, name := range right {
+		unique[name] = true
+	}
+	merged := make([]string, 0, len(unique))
+	for name := range unique {
+		merged = append(merged, name)
+	}
+	sort.Strings(merged)
+	return merged
 }
 
 // findListSkillFile matches SKILL.md case-insensitively, preferring the exact
