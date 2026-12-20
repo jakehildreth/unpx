@@ -20,22 +20,26 @@ BeforeAll {
         'unpx-darwin-amd64', 'unpx-darwin-arm64'
     )
     $Script:Checksums = ($Script:Assets | ForEach-Object { "$sum  $_" }) -join "`n"
+    $mismatchSum = '0' * 64
+    $Script:MismatchChecksums = ($Script:Assets | ForEach-Object { "$mismatchSum  $_" }) -join "`n"
 
     $Script:Listener = [System.Net.HttpListener]::new()
     $Script:Listener.Prefixes.Add('http://127.0.0.1:18923/')
     $Script:Listener.Start()
     $Script:ServerJob = Start-ThreadJob -ScriptBlock {
-        param($listener, $content, $checksums)
+        param($listener, $content, $checksums, $mismatchChecksums)
         while ($listener.IsListening) {
             try { $ctx = $listener.GetContext() } catch { break }
             $path = $ctx.Request.Url.AbsolutePath
-            $body = if ($path.EndsWith('checksums.txt')) { $checksums } else { $content }
+            $body = if ($path.EndsWith('checksums-mismatch.txt')) { $mismatchChecksums }
+                    elseif ($path.EndsWith('checksums.txt')) { $checksums }
+                    else { $content }
             $bytes = [System.Text.Encoding]::UTF8.GetBytes($body)
             $ctx.Response.ContentLength64 = $bytes.Length
             $ctx.Response.OutputStream.Write($bytes, 0, $bytes.Length)
             $ctx.Response.Close()
         }
-    } -ArgumentList $Script:Listener, $Script:ServedContent, $Script:Checksums
+    } -ArgumentList $Script:Listener, $Script:ServedContent, $Script:Checksums, $Script:MismatchChecksums
 
     # The script builds its download base as "https://github.com/$Repo/..." —
     # swap the scheme+host prefix so tests hit the local listener instead.
@@ -63,10 +67,14 @@ BeforeAll {
             Optional UNPX_BIN_DIR value for environment-override coverage.
         .PARAMETER InstallerPath
             Installer entry point to invoke. Defaults to the local-release copy.
+        .EXAMPLE
+            Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $bin
+            Runs a Linux AMD64 installation into a disposable override directory.
         .OUTPUTS
             PSCustomObject containing process results and disposable paths.
         #>
         [CmdletBinding()]
+        [OutputType([PSCustomObject])]
         param(
             [Parameter(Mandatory)]
             [ValidateSet('windows', 'linux', 'darwin')]
@@ -243,23 +251,31 @@ Describe 'install.ps1' {
         }
         It 'BinDirOverride wins over everything' {
             $custom = Join-Path $TestDrive 'override'
-            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $custom
+            $competing = Join-Path $TestDrive 'competing'
+            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $custom -BinDirEnvironment $competing
             $result.ExitCode | Should -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
             Test-Path (Join-Path $custom 'unpx') | Should -BeTrue
+            Test-Path (Join-Path $competing 'unpx') | Should -BeFalse
         }
     }
 
     Context 'checksum verification' {
         It 'fails closed on SHA-256 mismatch' {
-            # Point the script at a checksums file the server doesn't have:
-            # the listener serves the binary content for any other path, so
-            # the "checksums" download is the binary itself — never a match.
-            $badScript = Join-Path $TestDrive 'install-bad.ps1'
-            (Get-Content $Script:LocalScript -Raw) -replace 'checksums\.txt', 'checksums-bad.txt' |
-                Set-Content $badScript
-            $bin = Join-Path $TestDrive 'bin-bad'
-            $result = Invoke-InstallerChild -TargetOS linux -TargetArch amd64 -BinDirOverride $bin -InstallerPath $badScript
+            # Request a well-formed checksum manifest whose digest for the
+            # downloaded asset is deliberately incorrect.
+            $mismatchScript = Join-Path $TestDrive 'install-mismatch.ps1'
+            (Get-Content $Script:LocalScript -Raw) -replace 'checksums\.txt', 'checksums-mismatch.txt' |
+                Set-Content $mismatchScript
+            $bin = Join-Path $TestDrive 'bin-mismatch'
+            $installerArgs = @{
+                TargetOS = 'linux'
+                TargetArch = 'amd64'
+                BinDirOverride = $bin
+                InstallerPath = $mismatchScript
+            }
+            $result = Invoke-InstallerChild @installerArgs
             $result.ExitCode | Should -Not -Be 0 -Because "stdout:`n$($result.StdOut)`nstderr:`n$($result.StdErr)"
+            $result.StdErr | Should -Match 'SHA-256 mismatch'
             Test-Path (Join-Path $bin 'unpx') | Should -BeFalse
         }
     }
@@ -267,10 +283,6 @@ Describe 'install.ps1' {
     Context 'PATH persistence' {
         BeforeEach {
             $script:bin = Join-Path $TestDrive ("bin-" + [Guid]::NewGuid().ToString('N'))
-            $script:savedUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
-        }
-        AfterEach {
-            [Environment]::SetEnvironmentVariable('Path', $script:savedUserPath, 'User')
         }
         It 'does not persist BinDirOverride to the user PATH' {
             # Regression: overrides are test seams; persisting a throwaway dir
@@ -309,6 +321,7 @@ Describe 'install.ps1' {
                     }
                 }
             }
+            $script:savedUserPath = [Environment]::GetEnvironmentVariable('Path', 'User')
             try {
                 & $Script:LocalScript -TargetOS $targetOS -TargetArch amd64 -Tag '2099.1.10100'
                 if ($isWindowsTarget) {
@@ -320,6 +333,7 @@ Describe 'install.ps1' {
                     $hit | Should -Not -BeNullOrEmpty
                 }
             } finally {
+                [Environment]::SetEnvironmentVariable('Path', $script:savedUserPath, 'User')
                 Remove-Item $default -Recurse -Force -ErrorAction SilentlyContinue
                 if ($script:savedBin) { Move-Item $script:savedBin $default }
                 foreach ($p in '.zprofile', '.bash_profile', '.bashrc', '.profile') {
