@@ -83,7 +83,7 @@ Behavior notes:
 |---|---|---|
 | `-g` / `--global` | implemented | |
 | `--json` | implemented | shape mirrors upstream list.ts plus `managedBy` |
-| `-a` / `--agent` | implemented | filters tracked and untracked skills to discovered installations for the agent; missing entries are suppressed |
+| `-a` / `--agent` | implemented | filters canonical and agent-specific discovery before deduplication; selected paths and associations win, and missing entries are suppressed |
 
 Behavior notes:
 

@@ -274,6 +274,71 @@ func TestListAgentSymlinkDeduplication(t *testing.T) {
 	}
 }
 
+func TestListAgentFilteringMultipleCopies(t *testing.T) {
+	for _, global := range []bool{false, true} {
+		name := "project"
+		if global {
+			name = "global"
+		}
+		t.Run(name, func(t *testing.T) {
+			root := t.TempDir()
+			cwd := root
+			lockPath := filepath.Join(root, "unpx-lock.json")
+			if global {
+				isolateListGlobalEnvironment(t, root)
+				cwd = t.TempDir()
+				lockPath = filepath.Join(root, "xdg-state", "unpx", ".unpx-lock.json")
+			}
+			for _, agentDir := range []string{".adal", ".claude"} {
+				writeInventorySkill(t, filepath.Join(root, agentDir, "skills"), "shared-tracked")
+				writeInventorySkill(t, filepath.Join(root, agentDir, "skills"), "shared-untracked")
+			}
+			if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			lockBody := `{"version":1,"skills":{"shared-tracked":{"source":"acme/shared","sourceType":"github","agents":["adal","claude-code"]}}}`
+			if err := os.WriteFile(lockPath, []byte(lockBody), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			chdir(t, cwd)
+			resolvedRoot := root
+			if !global {
+				var err error
+				resolvedRoot, err = os.Getwd()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			args := []string{"list", "--agent", "claude-code", "--json"}
+			if global {
+				args = append(args, "--global")
+			}
+			var out, errOut bytes.Buffer
+			if code := Main(args, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stderr = %q", code, errOut.String())
+			}
+			var rows []map[string]any
+			if err := json.Unmarshal(out.Bytes(), &rows); err != nil {
+				t.Fatal(err)
+			}
+			if len(rows) != 2 || rows[0]["name"] != "shared-tracked" || rows[1]["name"] != "shared-untracked" {
+				t.Fatalf("rows = %s, want tracked and untracked Claude copies", out.String())
+			}
+			for _, row := range rows {
+				wantPath := filepath.Join(resolvedRoot, ".claude", "skills", row["name"].(string))
+				if row["path"] != wantPath {
+					t.Errorf("%s path = %v, want %q", row["name"], row["path"], wantPath)
+				}
+				agents, ok := row["agents"].([]any)
+				if !ok || len(agents) != 1 || agents[0] != "claude-code" {
+					t.Errorf("%s agents = %#v, want only claude-code", row["name"], row["agents"])
+				}
+			}
+		})
+	}
+}
+
 func setupListFilterFixture(t *testing.T, global bool) {
 	t.Helper()
 	root := t.TempDir()
