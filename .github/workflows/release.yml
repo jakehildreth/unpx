@@ -23,9 +23,9 @@ jobs:
           - { goos: linux, goarch: arm64, ext: "" }
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
 
@@ -49,12 +49,12 @@ jobs:
           shasum -a 256 "$out" > "$out.sha256"
 
       - name: attest
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: unpx-${{ matrix.target.goos }}-${{ matrix.target.goarch }}${{ matrix.target.ext }}
 
       - name: upload
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: unpx-${{ matrix.target.goos }}-${{ matrix.target.goarch }}
           path: |
@@ -66,10 +66,10 @@ jobs:
     needs: build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: download artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           pattern: unpx-*
           merge-multiple: true
