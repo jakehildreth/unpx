@@ -1060,17 +1060,13 @@ func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
 			failed++
-			if refresh {
-				pending = append(pending, agent)
-				expectedHash := agentCopy.baseline
-				if expectedHash == "" {
-					expectedHash = agentCopy.currentHash
-				}
-				if expectedHash != "" {
-					hashes[agent] = expectedHash
-				}
-			} else if agentCopy.baseline != "" {
-				hashes[agent] = agentCopy.baseline
+			pending = append(pending, agent)
+			expectedHash := agentCopy.currentHash
+			if expectedHash == "" {
+				expectedHash = agentCopy.baseline
+			}
+			if expectedHash != "" {
+				hashes[agent] = expectedHash
 			}
 			continue
 		}

@@ -1337,6 +1337,69 @@ func TestUpdatePendingAgentCopyRetriesAfterRenameFailure(t *testing.T) {
 	}
 }
 
+func TestUpdateExplicitAgentReplaceRetriesAfterRenameFailure(t *testing.T) {
+	proj := setupUpdateProject(t, "copy", []string{"claude-code"})
+	agentDir := filepath.Join(proj, ".claude", "skills", "pdf")
+	drifted := "---\nname: pdf\ndescription: agent local\n---\n"
+	if err := os.WriteFile(filepath.Join(agentDir, "SKILL.md"), []byte(drifted), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	srv := fakeRepoServer(t, testSkillMD)
+	defer stubFetchClient(srv)()
+
+	originalRename := updateAgentCopyRename
+	failRename := true
+	updateAgentCopyRename = func(oldPath, newPath string) error {
+		if failRename {
+			return errors.New("injected explicit agent rename failure")
+		}
+		return originalRename(oldPath, newPath)
+	}
+	t.Cleanup(func() { updateAgentCopyRename = originalRename })
+
+	var out, errOut bytes.Buffer
+	code := Main([]string{"update", "-y", "-p", "--content", "pdf@claude-code=replace"}, &out, &errOut)
+	if code != ExitError {
+		t.Fatalf("rename failure exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	if _, err := os.Lstat(agentDir); !os.IsNotExist(err) {
+		t.Fatalf("post-removal copy still exists (err = %v)", err)
+	}
+	lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := lk.Skills["pdf"]
+	if len(entry.PendingAgentCopies) != 1 || entry.PendingAgentCopies[0] != "claude-code" {
+		t.Fatalf("explicit replacement pending state = %v", entry.PendingAgentCopies)
+	}
+	if got := entry.AgentHashes["claude-code"]; got != hashUpdateContent(t, drifted) {
+		t.Fatalf("explicit replacement expected baseline = %q, want %q", got, hashUpdateContent(t, drifted))
+	}
+
+	failRename = false
+	out.Reset()
+	errOut.Reset()
+	if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("retry exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	data, err := os.ReadFile(filepath.Join(agentDir, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != testSkillMD {
+		t.Errorf("retry content = %q", data)
+	}
+	lk, err = lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry = lk.Skills["pdf"]
+	if entry.AgentHashes["claude-code"] != hashUpdateContent(t, testSkillMD) || len(entry.PendingAgentCopies) != 0 {
+		t.Errorf("retry final state = %+v", entry)
+	}
+}
+
 func TestUpdateCanonicalReplacementRepairsAgentLinks(t *testing.T) {
 	for _, dangling := range []bool{false, true} {
 		name := "missing link"
