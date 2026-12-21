@@ -27,6 +27,11 @@ import (
 
 // updateOptions carries the parsed update/check flags (upstream
 // parseUpdateOptions).
+var (
+	updateAgentCopyRename  = os.Rename
+	updateAgentLinkInstall = link.Install
+)
+
 type updateOptions struct {
 	global      bool
 	project     bool
@@ -414,6 +419,10 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 					workActionable = true
 				}
 			}
+			for _, agent := range entry.PendingAgentLinks {
+				_, _ = fmt.Fprintf(out, "  ! %s@%s has a pending link repair\n", work.name, agent)
+				workActionable = true
+			}
 			if workActionable {
 				actionable++
 			}
@@ -448,10 +457,17 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 			entry.ComputedHash = inspection.remoteHash
 			entry.RemoteHash = inspection.remoteHash
 		}
-		linkFailures := repairUpdateAgentLinks(&work, p.storeDir, p.global, canonicalReplaced, out)
+		linkHashes, pendingAgentLinks, linkFailures := repairUpdateAgentLinks(&work, p.storeDir, p.global, canonicalReplaced, out)
 		agentHashes, pendingAgentCopies, agentFailures := applyUpdateAgentCopies(&work, p.storeDir, canonicalReplaced, out)
+		if len(linkHashes) > 0 {
+			if agentHashes == nil {
+				agentHashes = map[string]string{}
+			}
+			maps.Copy(agentHashes, linkHashes)
+		}
 		entry.AgentHashes = agentHashes
 		entry.PendingAgentCopies = pendingAgentCopies
+		entry.PendingAgentLinks = pendingAgentLinks
 		failed += linkFailures + agentFailures
 		p.lock.Skills[work.name] = entry
 		if err := lock.Write(p.lockPath, p.lock); err != nil {
@@ -481,6 +497,10 @@ func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, gl
 		baseline := entry.AgentHashes[agent]
 		info, err := os.Lstat(path)
 		if errors.Is(err, os.ErrNotExist) {
+			if slices.Contains(entry.PendingAgentCopies, agent) && baseline != "" {
+				copies[agent] = &updateAgentCopy{agent: agent, path: path, baseline: baseline, state: updateAgentPending}
+				continue
+			}
 			if baseline != "" || entry.Mode == lock.ModeCopy {
 				return nil, fmt.Errorf("agent copy for %s@%s is unavailable: %w", name, agent, err)
 			}
@@ -511,7 +531,7 @@ func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, gl
 		}
 		agentCopy := &updateAgentCopy{agent: agent, path: path, currentHash: currentHash, baseline: baseline, state: updateAgentCurrent}
 		switch {
-		case slices.Contains(entry.PendingAgentCopies, agent):
+		case slices.Contains(entry.PendingAgentCopies, agent) && baseline != "" && currentHash == baseline:
 			agentCopy.state = updateAgentPending
 		case baseline == "" && canonicalHash != "" && currentHash == canonicalHash:
 			agentCopy.reconcile = true
@@ -526,6 +546,9 @@ func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, gl
 }
 
 func agentCopiesNeedWork(entry lock.Entry, copies map[string]*updateAgentCopy) bool {
+	if len(entry.PendingAgentLinks) > 0 {
+		return true
+	}
 	if len(entry.AgentHashes) != len(copies) {
 		return true
 	}
@@ -541,7 +564,7 @@ func checkedUpdateAgentHashes(copies map[string]*updateAgentCopy) map[string]str
 	hashes := map[string]string{}
 	for agent, agentCopy := range copies {
 		switch agentCopy.state {
-		case updateAgentCurrent:
+		case updateAgentCurrent, updateAgentPending:
 			if agentCopy.baseline != "" {
 				hashes[agent] = agentCopy.baseline
 			} else if agentCopy.reconcile {
@@ -934,16 +957,23 @@ func reinstallSkill(work *updateWork, storeDir string, afterStaging func() error
 	return nil
 }
 
-func repairUpdateAgentLinks(work *updateWork, storeDir string, global, canonicalReplaced bool, out io.Writer) int {
-	if !canonicalReplaced || work.entry.Mode == lock.ModeCopy {
-		return 0
+func repairUpdateAgentLinks(work *updateWork, storeDir string, global, canonicalReplaced bool, out io.Writer) (map[string]string, []string, int) {
+	if work.entry.Mode == lock.ModeCopy {
+		return nil, nil, 0
 	}
+	hashes := map[string]string{}
+	pending := []string{}
 	failed := 0
 	storePath := filepath.Join(storeDir, work.name)
 	for _, agent := range work.entry.Agents {
+		repair := canonicalReplaced || slices.Contains(work.entry.PendingAgentLinks, agent)
+		if !repair {
+			continue
+		}
 		agentDir, err := agentSkillsDir(agent, global)
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
+			pending = append(pending, agent)
 			failed++
 			continue
 		}
@@ -955,11 +985,13 @@ func repairUpdateAgentLinks(work *updateWork, storeDir string, global, canonical
 		missing := errors.Is(lstatErr, os.ErrNotExist)
 		if lstatErr != nil && !missing {
 			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, lstatErr)
+			pending = append(pending, agent)
 			failed++
 			continue
 		}
 		if !missing && info.Mode()&os.ModeSymlink == 0 && work.entry.Mode != lock.ModeJunction {
 			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: agent link is unavailable\n", work.name, agent)
+			pending = append(pending, agent)
 			failed++
 			continue
 		}
@@ -967,12 +999,28 @@ func repairUpdateAgentLinks(work *updateWork, storeDir string, global, canonical
 		if work.entry.Mode == lock.ModeJunction {
 			mode = link.ModeJunction
 		}
-		if _, err := link.Install(storePath, storePath, target, mode); err != nil {
+		result, err := updateAgentLinkInstall(storePath, storePath, target, mode)
+		if err != nil {
 			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
+			pending = append(pending, agent)
 			failed++
+			continue
+		}
+		agentHash, independent, err := hashIndependentAgentResult(result)
+		if err != nil {
+			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
+			pending = append(pending, agent)
+			failed++
+			continue
+		}
+		if independent {
+			hashes[agent] = agentHash
 		}
 	}
-	return failed
+	if len(hashes) == 0 {
+		hashes = nil
+	}
+	return hashes, pending, failed
 }
 
 func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced bool, out io.Writer) (map[string]string, []string, int) {
@@ -1014,6 +1062,13 @@ func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced
 			failed++
 			if refresh {
 				pending = append(pending, agent)
+				expectedHash := agentCopy.baseline
+				if expectedHash == "" {
+					expectedHash = agentCopy.currentHash
+				}
+				if expectedHash != "" {
+					hashes[agent] = expectedHash
+				}
 			} else if agentCopy.baseline != "" {
 				hashes[agent] = agentCopy.baseline
 			}
@@ -1077,17 +1132,26 @@ func replaceUpdateAgentCopy(work *updateWork, agentCopy *updateAgentCopy, storeD
 	if canonicalHash != work.inspection.currentHash {
 		return "", errors.New("canonical content changed during agent update; rerun")
 	}
-	currentHash, err := rehashUpdateAgentCopy(agentCopy, storeDir, work.name)
-	if err != nil {
-		return "", err
-	}
-	if currentHash != agentCopy.currentHash {
-		return "", errors.New("agent copy changed during update; rerun")
+	if agentCopy.currentHash == "" {
+		if _, err := os.Lstat(agentCopy.path); !errors.Is(err, os.ErrNotExist) {
+			if err == nil {
+				return "", errors.New("agent copy reappeared during update; rerun")
+			}
+			return "", err
+		}
+	} else {
+		currentHash, err := rehashUpdateAgentCopy(agentCopy, storeDir, work.name)
+		if err != nil {
+			return "", err
+		}
+		if currentHash != agentCopy.currentHash {
+			return "", errors.New("agent copy changed during update; rerun")
+		}
 	}
 	if err := os.RemoveAll(agentCopy.path); err != nil {
 		return "", err
 	}
-	if err := os.Rename(tmp, agentCopy.path); err != nil {
+	if err := updateAgentCopyRename(tmp, agentCopy.path); err != nil {
 		return "", fmt.Errorf("rename staged agent copy: %w", err)
 	}
 	return stagedHash, nil

@@ -157,7 +157,8 @@ Copies upstream's minimal, timestamp-free shape to minimize merge conflicts, min
 - `computedHash`: whole-folder SHA-256 of canonical content, used as the local content baseline.
 - `remoteHash`: whole-folder SHA-256 of fetched remote content. Required for new remote-backed records and omitted for local sources and unresolved legacy entries.
 - `agentHashes`: whole-folder SHA-256 baselines for independent agent-specific copies. Links and junctions have no entries; omit the object when no independent copies exist.
-- `pendingAgentCopies`: agent names whose approved clean-copy refresh failed before completion. The next update retries them automatically; omit the array when no refresh is pending.
+- `pendingAgentCopies`: agent names whose approved clean-copy refresh failed before completion. The next update retries them automatically while the copy still matches its expected pre-refresh baseline; changed bytes require the normal content decision. Omit the array when no refresh is pending.
+- `pendingAgentLinks`: agent names whose owned link or junction restoration failed. The next update retries restoration without another canonical replacement; omit the array when no repair is pending.
 
 ### Global lock: `$XDG_STATE_HOME/unpx/.unpx-lock.json`, else `~/.agents/.unpx-lock.json`
 

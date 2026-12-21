@@ -46,6 +46,7 @@ type Entry struct {
 	AgentHashes  map[string]string `json:"agentHashes,omitempty"`
 
 	PendingAgentCopies []string `json:"pendingAgentCopies,omitempty"`
+	PendingAgentLinks  []string `json:"pendingAgentLinks,omitempty"`
 
 	InstallMode string   `json:"installMode,omitempty"`
 	Agents      []string `json:"agents,omitempty"`
