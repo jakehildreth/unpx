@@ -13,8 +13,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"unpx/internal/link"
 	"unpx/internal/lock"
@@ -54,6 +56,24 @@ const (
 	updateUnresolvedBaseline updateSkillState = "unresolved baseline"
 )
 
+type updateAgentState string
+
+const (
+	updateAgentCurrent    updateAgentState = "current"
+	updateAgentDrift      updateAgentState = "agent-copy drift"
+	updateAgentUnresolved updateAgentState = "unresolved agent-copy baseline"
+)
+
+type updateAgentCopy struct {
+	agent       string
+	path        string
+	currentHash string
+	baseline    string
+	state       updateAgentState
+	reconcile   bool
+	resolution  string
+}
+
 type updateInspection struct {
 	state           updateSkillState
 	currentHash     string
@@ -62,6 +82,7 @@ type updateInspection struct {
 	cleanup         func()
 	reconcile       bool
 	canonicalAbsent bool
+	agentCopies     map[string]*updateAgentCopy
 }
 
 // parseUpdateArgs parses argv for update and check.
@@ -319,7 +340,12 @@ func prepareUpdateScope(global bool, opts *updateOptions) (*updateScopePlan, err
 		if inspection.cleanup != nil {
 			plan.cleanups = append(plan.cleanups, inspection.cleanup)
 		}
-		if inspection.reconcile || inspection.state != updateCurrent {
+		inspection.agentCopies, err = inspectUpdateAgentCopies(name, entry, storeDir, global, inspection.currentHash)
+		if err != nil {
+			plan.failures = append(plan.failures, updateFailure{name: name, err: err})
+			continue
+		}
+		if inspection.reconcile || inspection.state != updateCurrent || agentCopiesNeedWork(entry, inspection.agentCopies) {
 			plan.works = append(plan.works, updateWork{name: name, entry: entry, inspection: inspection})
 		}
 	}
@@ -350,48 +376,77 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 			}
 		}
 		if checkOnly {
+			dirty := inspection.reconcile
+			workActionable := false
 			if inspection.reconcile {
 				entry.ComputedHash = inspection.currentHash
 				if entry.SourceType != string(source.TypeLocal) {
 					entry.RemoteHash = inspection.remoteHash
 				}
-				p.lock.Skills[work.name] = entry
-				if err := lock.Write(p.lockPath, p.lock); err != nil {
-					return actionable, failed, err
-				}
-				continue
 			}
 			switch inspection.state {
 			case updateRemote:
 				_, _ = fmt.Fprintf(out, "  ↑ %s has an update (remote update)\n", work.name)
+				workActionable = true
 			case updateLocalDrift:
 				_, _ = fmt.Fprintf(out, "  ! %s has local drift\n", work.name)
+				workActionable = true
 			case updateContentConflict:
 				_, _ = fmt.Fprintf(out, "  ! %s has a content conflict\n", work.name)
+				workActionable = true
 			case updateUnresolvedBaseline:
 				_, _ = fmt.Fprintf(out, "  ! %s has an unresolved baseline\n", work.name)
+				workActionable = true
 			}
-			actionable++
+			agentHashes := checkedUpdateAgentHashes(inspection.agentCopies)
+			for _, agent := range sortedUpdateAgentKeys(inspection.agentCopies) {
+				agentCopy := inspection.agentCopies[agent]
+				switch agentCopy.state {
+				case updateAgentDrift:
+					_, _ = fmt.Fprintf(out, "  ! %s@%s has agent-copy drift\n", work.name, agent)
+					workActionable = true
+				case updateAgentUnresolved:
+					_, _ = fmt.Fprintf(out, "  ! %s@%s has an unresolved agent-copy baseline\n", work.name, agent)
+					workActionable = true
+				}
+			}
+			if workActionable {
+				actionable++
+			}
+			if !maps.Equal(entry.AgentHashes, agentHashes) {
+				entry.AgentHashes = agentHashes
+				dirty = true
+			}
+			if dirty {
+				p.lock.Skills[work.name] = entry
+				if err := lock.Write(p.lockPath, p.lock); err != nil {
+					return actionable, failed, err
+				}
+			}
 			continue
 		}
 
+		canonicalReplaced := false
 		if inspection.reconcile || work.resolution == "preserve" {
 			entry.ComputedHash = inspection.currentHash
 			if entry.SourceType != string(source.TypeLocal) {
 				entry.RemoteHash = inspection.remoteHash
 			}
-		} else {
+		} else if inspection.state != updateCurrent {
 			_, _ = fmt.Fprintf(out, "Updating %s…\n", work.name)
-			agentHashes, err := reinstallSkill(&work, p.storeDir, p.global, nil)
-			if err != nil {
+			if err := reinstallSkill(&work, p.storeDir, nil); err != nil {
 				_, _ = fmt.Fprintf(out, "  x failed to update %s: %v\n", work.name, err)
 				failed++
 				continue
 			}
+			canonicalReplaced = true
+			inspection.currentHash = inspection.remoteHash
 			entry.ComputedHash = inspection.remoteHash
 			entry.RemoteHash = inspection.remoteHash
-			entry.AgentHashes = agentHashes
 		}
+		agentHashes, agentFailures := applyUpdateAgentCopies(&work, p.storeDir, canonicalReplaced, out)
+		entry.AgentHashes = agentHashes
+		failed += agentFailures
 		p.lock.Skills[work.name] = entry
 		if err := lock.Write(p.lockPath, p.lock); err != nil {
 			return actionable, failed, err
@@ -403,6 +458,104 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 		}
 	}
 	return actionable, failed, nil
+}
+
+func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, global bool, canonicalHash string) (map[string]*updateAgentCopy, error) {
+	copies := map[string]*updateAgentCopy{}
+	canonicalReal, _ := filepath.EvalSymlinks(filepath.Join(storeDir, name))
+	for _, agent := range entry.Agents {
+		agentDir, err := agentSkillsDir(agent, global)
+		if err != nil {
+			return nil, err
+		}
+		path := filepath.Join(agentDir, name)
+		baseline := entry.AgentHashes[agent]
+		info, err := os.Lstat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			if baseline != "" || entry.Mode == lock.ModeCopy {
+				return nil, fmt.Errorf("agent copy for %s@%s is unavailable: %w", name, agent, err)
+			}
+			continue
+		}
+		if err != nil {
+			return nil, fmt.Errorf("inspect agent copy for %s@%s: %w", name, agent, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("agent copy for %s@%s is not a directory", name, agent)
+		}
+		resolved, err := filepath.EvalSymlinks(path)
+		if err != nil {
+			return nil, fmt.Errorf("resolve agent copy for %s@%s: %w", name, agent, err)
+		}
+		if canonicalReal != "" && resolved == canonicalReal {
+			continue
+		}
+		currentHash, err := computeHash(path)
+		if err != nil {
+			return nil, fmt.Errorf("hash agent copy for %s@%s: %w", name, agent, err)
+		}
+		agentCopy := &updateAgentCopy{agent: agent, path: path, currentHash: currentHash, baseline: baseline, state: updateAgentCurrent}
+		switch {
+		case baseline == "" && canonicalHash != "" && currentHash == canonicalHash:
+			agentCopy.reconcile = true
+		case baseline == "":
+			agentCopy.state = updateAgentUnresolved
+		case currentHash != baseline:
+			agentCopy.state = updateAgentDrift
+		}
+		copies[agent] = agentCopy
+	}
+	return copies, nil
+}
+
+func agentCopiesNeedWork(entry lock.Entry, copies map[string]*updateAgentCopy) bool {
+	if len(entry.AgentHashes) != len(copies) {
+		return true
+	}
+	for agent, agentCopy := range copies {
+		if _, ok := entry.AgentHashes[agent]; !ok || agentCopy.state != updateAgentCurrent || agentCopy.reconcile {
+			return true
+		}
+	}
+	return false
+}
+
+func checkedUpdateAgentHashes(copies map[string]*updateAgentCopy) map[string]string {
+	hashes := map[string]string{}
+	for agent, agentCopy := range copies {
+		switch agentCopy.state {
+		case updateAgentCurrent:
+			if agentCopy.baseline != "" {
+				hashes[agent] = agentCopy.baseline
+			} else if agentCopy.reconcile {
+				hashes[agent] = agentCopy.currentHash
+			}
+		case updateAgentDrift:
+			if agentCopy.baseline != "" {
+				hashes[agent] = agentCopy.baseline
+			}
+		}
+	}
+	if len(hashes) == 0 {
+		return nil
+	}
+	return hashes
+}
+
+func sortedUpdateAgentKeys(copies map[string]*updateAgentCopy) []string {
+	keys := make([]string, 0, len(copies))
+	for agent := range copies {
+		keys = append(keys, agent)
+	}
+	slices.Sort(keys)
+	return keys
+}
+
+func updateAgentNeedsResolution(agentCopy *updateAgentCopy) bool {
+	return agentCopy.state == updateAgentDrift || agentCopy.state == updateAgentUnresolved
 }
 
 func resolveUpdateWorks(opts *updateOptions, plans []*updateScopePlan) error {
@@ -422,12 +575,20 @@ func resolveUpdateWorks(opts *updateOptions, plans []*updateScopePlan) error {
 	}
 
 	assigned := map[*updateWork]bool{}
+	assignedAgents := map[*updateAgentCopy]bool{}
 	for _, key := range opts.contentKeys {
 		resolution := opts.content[key]
-		scope, name, qualified := strings.Cut(key, ":")
+		scope, targetName, qualified := strings.Cut(key, ":")
+		if !qualified {
+			targetName = key
+		}
+		name, agent, agentKey := strings.Cut(targetName, "@")
+		if name == "" || agentKey && (agent == "" || strings.Contains(agent, "@")) {
+			return updateUsagef("unknown skill key %q for --content", key)
+		}
 		var candidates []target
 		if qualified {
-			if scope != "global" && scope != "project" || name == "" || strings.Contains(name, ":") {
+			if scope != "global" && scope != "project" || strings.Contains(targetName, ":") {
 				return updateUsagef("unknown skill key %q for --content", key)
 			}
 			for _, candidate := range targets[name] {
@@ -436,17 +597,31 @@ func resolveUpdateWorks(opts *updateOptions, plans []*updateScopePlan) error {
 				}
 			}
 		} else {
-			name = key
 			candidates = targets[name]
 			if len(candidates) > 1 {
-				return updateUsagef("skill key %q is ambiguous; use global:%s or project:%s", key, name, name)
+				return updateUsagef("skill key %q is ambiguous; use global:%s or project:%s", key, targetName, targetName)
 			}
 		}
 		if len(candidates) != 1 {
 			return updateUsagef("unknown skill key %q for --content", key)
 		}
 		work := candidates[0].work
-		if work == nil || !updateNeedsResolution(work.entry, work.inspection) {
+		if work == nil {
+			return updateUsagef("--content is not applicable to %q", key)
+		}
+		if agentKey {
+			agentCopy := work.inspection.agentCopies[agent]
+			if agentCopy == nil || !updateAgentNeedsResolution(agentCopy) {
+				return updateUsagef("--content is not applicable to %q", key)
+			}
+			if assignedAgents[agentCopy] {
+				return updateUsagef("duplicate --content assignment for %q", key)
+			}
+			agentCopy.resolution = resolution
+			assignedAgents[agentCopy] = true
+			continue
+		}
+		if !updateNeedsResolution(work.entry, work.inspection) {
 			return updateUsagef("--content is not applicable to %q", key)
 		}
 		if assigned[work] {
@@ -462,23 +637,40 @@ func resolveUpdateWorks(opts *updateOptions, plans []*updateScopePlan) error {
 	for _, plan := range plans {
 		for i := range plan.works {
 			work := &plan.works[i]
-			if !updateNeedsResolution(work.entry, work.inspection) || work.resolution != "" {
-				continue
+			if updateNeedsResolution(work.entry, work.inspection) && work.resolution == "" {
+				if !opts.interactive {
+					return updateUsagef("update requires --content %s=<replace|preserve> for %q", work.name, work.name)
+				}
+				choice, err := opts.picker.Select("content resolution for "+work.name, []prompt.Option{
+					{Value: "replace", Label: "replace with remote content"},
+					{Value: "preserve", Label: "preserve local content"},
+				})
+				if err != nil {
+					return fmt.Errorf("content resolution for %s: %w", work.name, err)
+				}
+				if err := validateUpdateResolution(work, choice); err != nil {
+					return fmt.Errorf("content resolution for %s: %w", work.name, err)
+				}
+				work.resolution = choice
 			}
-			if !opts.interactive {
-				return updateUsagef("update requires --content %s=<replace|preserve> for %q", work.name, work.name)
+			for _, agent := range sortedUpdateAgentKeys(work.inspection.agentCopies) {
+				agentCopy := work.inspection.agentCopies[agent]
+				if !updateAgentNeedsResolution(agentCopy) || agentCopy.resolution != "" {
+					continue
+				}
+				key := work.name + "@" + agent
+				if !opts.interactive {
+					return updateUsagef("update requires --content %s=<replace|preserve> for %q", key, key)
+				}
+				choice, err := opts.picker.Select("content resolution for "+key, []prompt.Option{
+					{Value: "replace", Label: "replace with canonical content"},
+					{Value: "preserve", Label: "preserve local content"},
+				})
+				if err != nil {
+					return fmt.Errorf("content resolution for %s: %w", key, err)
+				}
+				agentCopy.resolution = choice
 			}
-			choice, err := opts.picker.Select("content resolution for "+work.name, []prompt.Option{
-				{Value: "replace", Label: "replace with remote content"},
-				{Value: "preserve", Label: "preserve local content"},
-			})
-			if err != nil {
-				return fmt.Errorf("content resolution for %s: %w", work.name, err)
-			}
-			if err := validateUpdateResolution(work, choice); err != nil {
-				return fmt.Errorf("content resolution for %s: %w", work.name, err)
-			}
-			work.resolution = choice
 		}
 	}
 	return nil
@@ -703,59 +895,144 @@ func inspectSkillForUpdate(name string, entry lock.Entry, storeDir string) (*upd
 }
 
 // reinstallSkill stages first, then guards canonical content immediately
-// before deletion. afterStaging is the deterministic concurrent-edit seam.
-func reinstallSkill(work *updateWork, storeDir string, global bool, afterStaging func() error) (map[string]string, error) {
-	name := work.name
-	entry := work.entry
-	storePath := filepath.Join(storeDir, name)
-
+// before deletion. Agent copies are applied independently afterward.
+func reinstallSkill(work *updateWork, storeDir string, afterStaging func() error) error {
+	storePath := filepath.Join(storeDir, work.name)
 	tmp, err := stageSkillForInstall(work.inspection.fetchedRoot, storeDir)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 	if afterStaging != nil {
 		if err := afterStaging(); err != nil {
-			return nil, err
+			return err
 		}
 	}
 	if err := guardUpdateWork(work, storeDir, "update"); err != nil {
-		return nil, err
+		return err
 	}
 	if err := os.RemoveAll(storePath); err != nil {
-		return nil, err
+		return err
 	}
 	if err := os.Rename(tmp, storePath); err != nil {
-		return nil, fmt.Errorf("rename staged skill into place: %w", err)
+		return fmt.Errorf("rename staged skill into place: %w", err)
 	}
+	return nil
+}
 
-	mode := link.ModeSymlink
-	if entry.Mode == lock.ModeCopy {
-		mode = link.ModeCopy
-	}
-	agentHashes := make(map[string]string)
-	for _, agent := range entry.Agents {
-		agentDir, err := agentSkillsDir(agent, global)
+func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced bool, out io.Writer) (map[string]string, int) {
+	hashes := map[string]string{}
+	failed := 0
+	for _, agent := range sortedUpdateAgentKeys(work.inspection.agentCopies) {
+		agentCopy := work.inspection.agentCopies[agent]
+		refresh := canonicalReplaced && agentCopy.state == updateAgentCurrent
+		if agentCopy.state == updateAgentCurrent && !refresh {
+			if agentCopy.baseline == "" {
+				agentCopy.baseline = agentCopy.currentHash
+			}
+			hashes[agent] = agentCopy.baseline
+			continue
+		}
+		if agentCopy.resolution == "preserve" {
+			currentHash, err := rehashUpdateAgentCopy(agentCopy, storeDir, work.name)
+			if err != nil {
+				_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
+				failed++
+				if agentCopy.baseline != "" {
+					hashes[agent] = agentCopy.baseline
+				}
+				continue
+			}
+			agentCopy.currentHash = currentHash
+			agentCopy.baseline = currentHash
+			hashes[agent] = currentHash
+			continue
+		}
+		if agentCopy.state != updateAgentCurrent && agentCopy.resolution != "replace" {
+			continue
+		}
+		_, _ = fmt.Fprintf(out, "Updating %s@%s…\n", work.name, agent)
+		newHash, err := replaceUpdateAgentCopy(work, agentCopy, storeDir)
 		if err != nil {
-			return nil, err
+			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
+			failed++
+			if agentCopy.baseline != "" {
+				hashes[agent] = agentCopy.baseline
+			}
+			continue
 		}
-		target := filepath.Join(agentDir, name)
-		res, err := link.Install(storePath, storePath, target, mode)
-		if err != nil {
-			return nil, fmt.Errorf("re-link for %s: %w", agent, err)
-		}
-		agentHash, independent, err := hashIndependentAgentResult(res)
-		if err != nil {
-			return nil, fmt.Errorf("hash agent copy for %s: %w", agent, err)
-		}
-		if independent {
-			agentHashes[agent] = agentHash
-		}
+		agentCopy.currentHash = newHash
+		agentCopy.baseline = newHash
+		agentCopy.state = updateAgentCurrent
+		hashes[agent] = newHash
 	}
-	if len(agentHashes) == 0 {
-		return nil, nil
+	if len(hashes) == 0 {
+		return nil, failed
 	}
-	return agentHashes, nil
+	return hashes, failed
+}
+
+func rehashUpdateAgentCopy(agentCopy *updateAgentCopy, storeDir, name string) (string, error) {
+	info, err := os.Lstat(agentCopy.path)
+	if err != nil {
+		return "", fmt.Errorf("agent copy is unavailable: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return "", errors.New("agent copy is no longer an independent directory")
+	}
+	resolved, err := filepath.EvalSymlinks(agentCopy.path)
+	if err != nil {
+		return "", err
+	}
+	canonicalReal, _ := filepath.EvalSymlinks(filepath.Join(storeDir, name))
+	if canonicalReal != "" && resolved == canonicalReal {
+		return "", errors.New("agent copy is no longer independent of canonical content")
+	}
+	currentHash, err := computeHash(agentCopy.path)
+	if err != nil {
+		return "", fmt.Errorf("rehash agent copy: %w", err)
+	}
+	return currentHash, nil
+}
+
+func replaceUpdateAgentCopy(work *updateWork, agentCopy *updateAgentCopy, storeDir string) (string, error) {
+	canonicalDir := filepath.Join(storeDir, work.name)
+	if err := os.MkdirAll(filepath.Dir(agentCopy.path), 0o755); err != nil {
+		return "", err
+	}
+	tmp, err := os.MkdirTemp(filepath.Dir(agentCopy.path), ".staging-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = os.RemoveAll(tmp) }()
+	if _, err := link.Install(canonicalDir, canonicalDir, tmp, link.ModeCopy); err != nil {
+		return "", fmt.Errorf("stage agent copy: %w", err)
+	}
+	stagedHash, err := computeHash(tmp)
+	if err != nil {
+		return "", err
+	}
+	canonicalHash, err := hashCanonicalSkill(storeDir, work.name)
+	if err != nil {
+		return "", fmt.Errorf("rehash canonical content: %w", err)
+	}
+	if canonicalHash != work.inspection.currentHash {
+		return "", errors.New("canonical content changed during agent update; rerun")
+	}
+	currentHash, err := rehashUpdateAgentCopy(agentCopy, storeDir, work.name)
+	if err != nil {
+		return "", err
+	}
+	if currentHash != agentCopy.currentHash {
+		return "", errors.New("agent copy changed during update; rerun")
+	}
+	if err := os.RemoveAll(agentCopy.path); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, agentCopy.path); err != nil {
+		return "", fmt.Errorf("rename staged agent copy: %w", err)
+	}
+	return stagedHash, nil
 }
 
 // upstreamOwnedNames returns skills owned by the shared store's upstream locks.
