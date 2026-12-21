@@ -483,15 +483,15 @@ func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, gl
 		if info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		if !info.IsDir() {
-			return nil, fmt.Errorf("agent copy for %s@%s is not a directory", name, agent)
-		}
 		resolved, err := filepath.EvalSymlinks(path)
 		if err != nil {
 			return nil, fmt.Errorf("resolve agent copy for %s@%s: %w", name, agent, err)
 		}
 		if canonicalReal != "" && resolved == canonicalReal {
 			continue
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("agent copy for %s@%s is not a directory", name, agent)
 		}
 		currentHash, err := computeHash(path)
 		if err != nil {
