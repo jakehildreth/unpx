@@ -1189,7 +1189,7 @@ func repairScope(lk *lock.File, storeDir string, global bool, out io.Writer) err
 				continue // resolves fine
 			}
 			fi, lerr := os.Lstat(target)
-			if lerr == nil && fi.Mode()&os.ModeSymlink == 0 && !fi.IsDir() {
+			if lerr == nil && fi.Mode()&os.ModeSymlink == 0 && !fi.IsDir() && entry.Mode != lock.ModeJunction {
 				continue // a real file we don't own; leave it
 			}
 			if lerr != nil && !os.IsNotExist(lerr) {
