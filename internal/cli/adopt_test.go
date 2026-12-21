@@ -102,6 +102,21 @@ func decodeAdoptTestEnvelope(t *testing.T, data []byte) adoptEnvelope {
 	return envelope
 }
 
+func TestAdoptNoCandidatesJSONEnvelope(t *testing.T) {
+	isolateGlobal(t)
+	chdir(t, t.TempDir())
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"adopt", "--all", "-p", "-y", "--json"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	envelope := decodeAdoptTestEnvelope(t, out.Bytes())
+	if envelope.Version != 1 || envelope.Command != "adopt" || envelope.Plan == nil || envelope.Results == nil || envelope.Errors == nil ||
+		len(envelope.Plan) != 0 || len(envelope.Results) != 0 || len(envelope.Errors) != 0 ||
+		envelope.Summary.Adopted != 0 || envelope.Summary.Skipped != 0 || envelope.Summary.Failed != 0 || errOut.Len() != 0 {
+		t.Errorf("empty envelope = %+v, stderr = %q", envelope, errOut.String())
+	}
+}
+
 func TestAdoptImportAliasAndRetry(t *testing.T) {
 	isolateGlobal(t)
 	project := t.TempDir()
@@ -140,6 +155,16 @@ func TestAdoptImportAliasAndRetry(t *testing.T) {
 	}
 	if !bytes.Equal(before, after) {
 		t.Error("idempotent retry rewrote the unpx lock")
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Main([]string{"adopt", "pdf", "-p", "-y"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("text retry exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	want := "[i] skipped project:unpx:pdf: already adopted\nadoption summary: 0 adopted, 1 skipped, 0 failed\n"
+	if out.String() != want || errOut.Len() != 0 {
+		t.Errorf("all-skipped output = %q, want %q, stderr = %q", out.String(), want, errOut.String())
 	}
 }
 

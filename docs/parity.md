@@ -119,7 +119,8 @@ Behavior notes:
 | `-p` / `--project` | implemented | both flags → both scopes |
 | `-y` / `--yes` | implemented | non-interactive scope auto-detect (upstream: project if project skills exist, else global); never supplies a content decision |
 | `[skills...]` positional | implemented | case-insensitive substring filter (upstream matchesSkillFilter) |
-| `--content <skill>=<replace\|preserve>` | implemented (update only) | repeatable; `global:` or `project:` qualifies duplicate names; unknown, duplicate, and inapplicable keys fail before mutation |
+| `--content <skill>=<replace\|preserve>` | implemented (update only) | canonical content; repeatable; `global:` or `project:` qualifies duplicate names; unknown, duplicate, and inapplicable keys fail before mutation |
+| `--content <skill>@<agent>=<replace\|preserve>` | implemented (update only) | independent agent copy; repeatable with the same scope qualification and validation |
 
 Behavior notes:
 
@@ -147,8 +148,19 @@ Behavior notes:
   directory `skillPath` values hash the same skill folder without rewriting
   source metadata. Both forms resolve inside the real fetched root; traversal
   and symlink escapes fail before hashing or replacement.
-- **Copies stay copies:** reinstall honors the lock's `mode` (upstream fix
-  34a28bf). Verified by `TestUpdateCopyStaysCopy`.
+- **Independent agent copies:** physical copies have `agentHashes`; links and
+  junctions do not. Check reports agent-copy drift separately from canonical
+  drift and never changes copy content. Approved canonical replacement
+  refreshes only copies that still match their baselines. Drifted copies
+  require interactive or agent-qualified replace/preserve decisions. Replace
+  writes current canonical content and resets that copy baseline; preserve
+  leaves bytes unchanged and acknowledges current content. Unresolved legacy
+  copy baselines reconcile automatically only when copy content matches
+  canonical content; differences require resolution and unavailable content
+  fails loudly. Regression tests include `TestUpdateCopyStaysCopy`,
+  `TestCheckReportsIndependentAgentCopyDrift`,
+  `TestUpdateAgentCopyResolutions`, and
+  `TestUpdateUnresolvedAgentCopyBaselines`.
 - **check repairs:** broken agent symlinks/junctions whose target is missing
   are re-linked from the store (verified by `TestCheckRepairsBrokenLink`;
   the Windows junction case shares `link.Install`).

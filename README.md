@@ -58,6 +58,7 @@ unpx skills adopt pdf -p -y --source pdf=owner/repo --path pdf=skills/pdf
 unpx skills adopt pdf -p -y --content pdf=replace # replace canonical content during adoption
 unpx skills check                        # find drift and repair broken links
 unpx skills update --content pdf=preserve # acknowledge local edits without replacing them
+unpx skills update --content pdf@claude-code=preserve # preserve an independent agent copy
 ```
 
 ## A note on locks

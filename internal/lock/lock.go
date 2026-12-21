@@ -44,9 +44,13 @@ type Entry struct {
 	ComputedHash string            `json:"computedHash"`
 	RemoteHash   string            `json:"remoteHash,omitempty"`
 	AgentHashes  map[string]string `json:"agentHashes,omitempty"`
-	InstallMode  string            `json:"installMode,omitempty"`
-	Agents       []string          `json:"agents,omitempty"`
-	Mode         Mode              `json:"mode,omitempty"`
+
+	PendingAgentCopies []string `json:"pendingAgentCopies,omitempty"`
+	PendingAgentLinks  []string `json:"pendingAgentLinks,omitempty"`
+
+	InstallMode string   `json:"installMode,omitempty"`
+	Agents      []string `json:"agents,omitempty"`
+	Mode        Mode     `json:"mode,omitempty"`
 }
 
 // File is a lock file: a version and a name→entry map.
