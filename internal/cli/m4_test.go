@@ -1142,6 +1142,119 @@ func TestUpdateCopyStaysCopy(t *testing.T) {
 	}
 }
 
+func TestUpdateCleanAgentCopyFailureRetries(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory permissions are not a deterministic staging failure on Windows")
+	}
+	proj := setupUpdateProject(t, "copy", []string{"claude-code"})
+	agentParent := filepath.Join(proj, ".claude", "skills")
+	agentPath := filepath.Join(agentParent, "pdf", "SKILL.md")
+	changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+	srv := fakeRepoServer(t, changed)
+	defer stubFetchClient(srv)()
+
+	if err := os.Chmod(agentParent, 0o500); err != nil {
+		t.Fatal(err)
+	}
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitError {
+		t.Fatalf("failed refresh exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	if err := os.Chmod(agentParent, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	agent, err := os.ReadFile(agentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(agent) != testSkillMD {
+		t.Fatalf("failed refresh changed old agent bytes: %q", agent)
+	}
+	lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lk.Skills["pdf"].ComputedHash; got != hashUpdateContent(t, changed) {
+		t.Fatalf("canonical baseline did not advance: %q", got)
+	}
+	if pending := lk.Skills["pdf"].PendingAgentCopies; len(pending) != 1 || pending[0] != "claude-code" {
+		t.Fatalf("failed refresh pending state = %v", pending)
+	}
+
+	out.Reset()
+	errOut.Reset()
+	if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("retry exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	agent, err = os.ReadFile(agentPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(agent) != changed {
+		t.Errorf("retry did not refresh agent copy: %q", agent)
+	}
+	lk, err = lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := lk.Skills["pdf"].AgentHashes["claude-code"]; got != hashUpdateContent(t, changed) {
+		t.Errorf("retry agent baseline = %q, want %q", got, hashUpdateContent(t, changed))
+	}
+	if pending := lk.Skills["pdf"].PendingAgentCopies; len(pending) != 0 {
+		t.Errorf("successful retry retained pending state: %v", pending)
+	}
+}
+
+func TestUpdateCanonicalReplacementRepairsAgentLinks(t *testing.T) {
+	for _, dangling := range []bool{false, true} {
+		name := "missing link"
+		if dangling {
+			name = "dangling link"
+		}
+		t.Run(name, func(t *testing.T) {
+			proj := setupUpdateProject(t, "symlink", []string{"claude-code"})
+			agentPath := filepath.Join(proj, ".claude", "skills", "pdf")
+			if err := os.Remove(agentPath); err != nil {
+				t.Fatal(err)
+			}
+			if dangling {
+				if err := os.Symlink(filepath.Join(proj, ".agents", "skills", "gone"), agentPath); err != nil {
+					t.Fatal(err)
+				}
+			}
+			changed := "---\nname: pdf\ndescription: remote\n---\n\n# remote update\n"
+			srv := fakeRepoServer(t, changed)
+			defer stubFetchClient(srv)()
+
+			var out, errOut bytes.Buffer
+			if code := Main([]string{"update", "-y", "-p"}, &out, &errOut); code != ExitOK {
+				t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+			}
+			data, err := os.ReadFile(filepath.Join(agentPath, "SKILL.md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(data) != changed {
+				t.Errorf("repaired agent content = %q", data)
+			}
+			info, err := os.Lstat(agentPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if runtime.GOOS != "windows" && info.Mode()&os.ModeSymlink == 0 {
+				t.Errorf("repaired installation mode = %v, want link", info.Mode())
+			}
+			lk, err := lockReadForTest(filepath.Join(proj, "unpx-lock.json"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(lk.Skills["pdf"].AgentHashes) != 0 {
+				t.Errorf("link received agent hashes: %+v", lk.Skills["pdf"].AgentHashes)
+			}
+		})
+	}
+}
+
 func TestCheckReportsIndependentAgentCopyDrift(t *testing.T) {
 	proj := setupUpdateProject(t, "copy", []string{"claude-code"})
 	agentPath := filepath.Join(proj, ".claude", "skills", "pdf", "SKILL.md")
@@ -1566,6 +1679,64 @@ func TestCheckJunctionHasNoAgentBaseline(t *testing.T) {
 	}
 }
 
+func TestCheckRepairsMovedProjectJunction(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("junctions require Windows")
+	}
+	proj := setupUpdateProject(t, "copy", []string{"claude-code"})
+	store := filepath.Join(proj, ".agents", "skills", "pdf")
+	target := filepath.Join(proj, ".claude", "skills", "pdf")
+	if err := os.RemoveAll(target); err != nil {
+		t.Fatal(err)
+	}
+	res, err := link.Install(store, store, target, link.ModeSymlink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Mode != link.ModeJunction {
+		t.Fatalf("mode = %q, want junction", res.Mode)
+	}
+	lockPath := filepath.Join(proj, "unpx-lock.json")
+	lk, err := lockReadForTest(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := lk.Skills["pdf"]
+	entry.Mode = lock.ModeJunction
+	lk.Skills["pdf"] = entry
+	if err := lock.Write(lockPath, lk); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(filepath.Dir(proj)); err != nil {
+		t.Fatal(err)
+	}
+	moved := proj + "-moved"
+	if err := os.Rename(proj, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(moved); err != nil {
+		t.Fatal(err)
+	}
+	srv := fakeRepoServer(t, testSkillMD)
+	defer stubFetchClient(srv)()
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"check", "-y", "-p"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	movedTarget := filepath.Join(moved, ".claude", "skills", "pdf", "SKILL.md")
+	if _, err := os.Stat(movedTarget); err != nil {
+		t.Errorf("moved junction was not repaired: %v", err)
+	}
+	lk, err = lockReadForTest(filepath.Join(moved, "unpx-lock.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(lk.Skills["pdf"].AgentHashes) != 0 {
+		t.Errorf("junction retained agent hashes: %+v", lk.Skills["pdf"].AgentHashes)
+	}
+}
+
 func TestUpdateCopyRecordsFilteredAgentHash(t *testing.T) {
 	proj := setupUpdateProject(t, "copy", []string{"claude-code"})
 	changed := "---\nname: pdf\ndescription: v2\n---\n\n# v2\n"
@@ -1719,6 +1890,73 @@ func TestCheckStagingOwnershipAndCompleteness(t *testing.T) {
 	}
 	if _, err := os.Stat(incomplete + ".unpx-staging"); !os.IsNotExist(err) {
 		t.Errorf("incomplete artifact metadata still present (err = %v)", err)
+	}
+}
+
+func TestCheckAgentStagingOwnershipAndCompleteness(t *testing.T) {
+	proj := setupUpdateProject(t, "copy", []string{"claude-code"})
+	agentParent := filepath.Join(proj, ".claude", "skills")
+	const marker = "unpx:incomplete-staging:v1\n"
+
+	valid := filepath.Join(agentParent, ".staging-valid")
+	if err := os.MkdirAll(valid, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(valid, "SKILL.md"), []byte(testSkillMD), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(valid+".unpx-staging", []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := filepath.Join(agentParent, ".staging-upstream")
+	if err := os.MkdirAll(upstream, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(upstream+".unpx-staging", []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	up := `{"version":2,"skills":{".staging-upstream":{"source":"owner/repo","sourceType":"github","computedHash":"abc"}}}`
+	if err := os.WriteFile(filepath.Join(proj, "skills-lock.json"), []byte(up), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	user := filepath.Join(agentParent, ".staging-user")
+	if err := os.MkdirAll(user, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(user, "partial"), []byte("user data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	incomplete := filepath.Join(agentParent, ".staging-unpx")
+	if err := os.MkdirAll(incomplete, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(incomplete+".unpx-staging", []byte(marker), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(incomplete, "partial"), []byte("interrupted copy"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := fakeRepoServer(t, testSkillMD)
+	defer stubFetchClient(srv)()
+
+	var out, errOut bytes.Buffer
+	if code := Main([]string{"check", "-y", "-p"}, &out, &errOut); code != ExitOK {
+		t.Fatalf("exit = %d, stdout = %q, stderr = %q", code, out.String(), errOut.String())
+	}
+	for _, preserved := range []string{valid, upstream, user} {
+		if _, err := os.Stat(preserved); err != nil {
+			t.Errorf("check removed protected agent staging path %s: %v", preserved, err)
+		}
+	}
+	if _, err := os.Stat(incomplete); !os.IsNotExist(err) {
+		t.Errorf("owned incomplete agent staging still present (err = %v)", err)
+	}
+	if _, err := os.Stat(incomplete + ".unpx-staging"); !os.IsNotExist(err) {
+		t.Errorf("agent staging metadata still present (err = %v)", err)
 	}
 }
 

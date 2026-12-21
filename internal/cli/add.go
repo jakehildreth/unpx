@@ -1015,6 +1015,14 @@ const (
 // stageSkillForInstall leaves a sibling ownership marker until the copy is
 // complete, outside the skill payload namespace.
 func stageSkillForInstall(root, storeDir string) (string, error) {
+	return stageSkillWithMarker(storeDir, func(tmp string) error {
+		return copyTreeForAdd(root, tmp)
+	})
+}
+
+// stageSkillWithMarker shares the interrupted-staging ownership contract with
+// canonical and filtered agent-copy installation.
+func stageSkillWithMarker(storeDir string, stage func(string) error) (string, error) {
 	if err := os.MkdirAll(storeDir, 0o755); err != nil {
 		return "", err
 	}
@@ -1031,7 +1039,7 @@ func stageSkillForInstall(root, storeDir string) (string, error) {
 	if err := os.WriteFile(marker, []byte(stagingMarkerContent), 0o600); err != nil {
 		return fail(fmt.Errorf("mark staging dir: %w", err))
 	}
-	if err := copyTreeForAdd(root, tmp); err != nil {
+	if err := stage(tmp); err != nil {
 		return fail(fmt.Errorf("stage skill: %w", err))
 	}
 	if err := os.Remove(marker); err != nil {

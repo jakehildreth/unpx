@@ -62,6 +62,7 @@ const (
 	updateAgentCurrent    updateAgentState = "current"
 	updateAgentDrift      updateAgentState = "agent-copy drift"
 	updateAgentUnresolved updateAgentState = "unresolved agent-copy baseline"
+	updateAgentPending    updateAgentState = "pending agent-copy refresh"
 )
 
 type updateAgentCopy struct {
@@ -408,6 +409,9 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 				case updateAgentUnresolved:
 					_, _ = fmt.Fprintf(out, "  ! %s@%s has an unresolved agent-copy baseline\n", work.name, agent)
 					workActionable = true
+				case updateAgentPending:
+					_, _ = fmt.Fprintf(out, "  ! %s@%s has a pending agent-copy refresh\n", work.name, agent)
+					workActionable = true
 				}
 			}
 			if workActionable {
@@ -444,9 +448,11 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 			entry.ComputedHash = inspection.remoteHash
 			entry.RemoteHash = inspection.remoteHash
 		}
-		agentHashes, agentFailures := applyUpdateAgentCopies(&work, p.storeDir, canonicalReplaced, out)
+		linkFailures := repairUpdateAgentLinks(&work, p.storeDir, p.global, canonicalReplaced, out)
+		agentHashes, pendingAgentCopies, agentFailures := applyUpdateAgentCopies(&work, p.storeDir, canonicalReplaced, out)
 		entry.AgentHashes = agentHashes
-		failed += agentFailures
+		entry.PendingAgentCopies = pendingAgentCopies
+		failed += linkFailures + agentFailures
 		p.lock.Skills[work.name] = entry
 		if err := lock.Write(p.lockPath, p.lock); err != nil {
 			return actionable, failed, err
@@ -488,6 +494,9 @@ func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, gl
 		}
 		agentInfo, err := os.Stat(path)
 		if err != nil {
+			if entry.Mode == lock.ModeJunction && errors.Is(err, os.ErrNotExist) {
+				continue
+			}
 			return nil, fmt.Errorf("stat agent copy for %s@%s: %w", name, agent, err)
 		}
 		if canonicalInfo != nil && os.SameFile(canonicalInfo, agentInfo) {
@@ -502,6 +511,8 @@ func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, gl
 		}
 		agentCopy := &updateAgentCopy{agent: agent, path: path, currentHash: currentHash, baseline: baseline, state: updateAgentCurrent}
 		switch {
+		case slices.Contains(entry.PendingAgentCopies, agent):
+			agentCopy.state = updateAgentPending
 		case baseline == "" && canonicalHash != "" && currentHash == canonicalHash:
 			agentCopy.reconcile = true
 		case baseline == "":
@@ -923,12 +934,54 @@ func reinstallSkill(work *updateWork, storeDir string, afterStaging func() error
 	return nil
 }
 
-func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced bool, out io.Writer) (map[string]string, int) {
+func repairUpdateAgentLinks(work *updateWork, storeDir string, global, canonicalReplaced bool, out io.Writer) int {
+	if !canonicalReplaced || work.entry.Mode == lock.ModeCopy {
+		return 0
+	}
+	failed := 0
+	storePath := filepath.Join(storeDir, work.name)
+	for _, agent := range work.entry.Agents {
+		agentDir, err := agentSkillsDir(agent, global)
+		if err != nil {
+			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
+			failed++
+			continue
+		}
+		target := filepath.Join(agentDir, work.name)
+		if _, err := os.Stat(target); err == nil {
+			continue
+		}
+		info, lstatErr := os.Lstat(target)
+		missing := errors.Is(lstatErr, os.ErrNotExist)
+		if lstatErr != nil && !missing {
+			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, lstatErr)
+			failed++
+			continue
+		}
+		if !missing && info.Mode()&os.ModeSymlink == 0 && work.entry.Mode != lock.ModeJunction {
+			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: agent link is unavailable\n", work.name, agent)
+			failed++
+			continue
+		}
+		mode := link.ModeSymlink
+		if work.entry.Mode == lock.ModeJunction {
+			mode = link.ModeJunction
+		}
+		if _, err := link.Install(storePath, storePath, target, mode); err != nil {
+			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
+			failed++
+		}
+	}
+	return failed
+}
+
+func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced bool, out io.Writer) (map[string]string, []string, int) {
 	hashes := map[string]string{}
+	pending := []string{}
 	failed := 0
 	for _, agent := range sortedUpdateAgentKeys(work.inspection.agentCopies) {
 		agentCopy := work.inspection.agentCopies[agent]
-		refresh := canonicalReplaced && agentCopy.state == updateAgentCurrent
+		refresh := agentCopy.state == updateAgentPending || canonicalReplaced && agentCopy.state == updateAgentCurrent
 		if agentCopy.state == updateAgentCurrent && !refresh {
 			if agentCopy.baseline == "" {
 				agentCopy.baseline = agentCopy.currentHash
@@ -951,7 +1004,7 @@ func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced
 			hashes[agent] = currentHash
 			continue
 		}
-		if agentCopy.state != updateAgentCurrent && agentCopy.resolution != "replace" {
+		if agentCopy.state != updateAgentCurrent && agentCopy.state != updateAgentPending && agentCopy.resolution != "replace" {
 			continue
 		}
 		_, _ = fmt.Fprintf(out, "Updating %s@%s…\n", work.name, agent)
@@ -959,7 +1012,9 @@ func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced
 		if err != nil {
 			_, _ = fmt.Fprintf(out, "  x failed to update %s@%s: %v\n", work.name, agent, err)
 			failed++
-			if agentCopy.baseline != "" {
+			if refresh {
+				pending = append(pending, agent)
+			} else if agentCopy.baseline != "" {
 				hashes[agent] = agentCopy.baseline
 			}
 			continue
@@ -970,9 +1025,9 @@ func applyUpdateAgentCopies(work *updateWork, storeDir string, canonicalReplaced
 		hashes[agent] = newHash
 	}
 	if len(hashes) == 0 {
-		return nil, failed
+		hashes = nil
 	}
-	return hashes, failed
+	return hashes, pending, failed
 }
 
 func rehashUpdateAgentCopy(agentCopy *updateAgentCopy, storeDir, name string) (string, error) {
@@ -1003,17 +1058,14 @@ func rehashUpdateAgentCopy(agentCopy *updateAgentCopy, storeDir, name string) (s
 
 func replaceUpdateAgentCopy(work *updateWork, agentCopy *updateAgentCopy, storeDir string) (string, error) {
 	canonicalDir := filepath.Join(storeDir, work.name)
-	if err := os.MkdirAll(filepath.Dir(agentCopy.path), 0o755); err != nil {
-		return "", err
-	}
-	tmp, err := os.MkdirTemp(filepath.Dir(agentCopy.path), ".staging-*")
+	tmp, err := stageSkillWithMarker(filepath.Dir(agentCopy.path), func(tmp string) error {
+		_, err := link.Install(canonicalDir, canonicalDir, tmp, link.ModeCopy)
+		return err
+	})
 	if err != nil {
-		return "", err
-	}
-	defer func() { _ = os.RemoveAll(tmp) }()
-	if _, err := link.Install(canonicalDir, canonicalDir, tmp, link.ModeCopy); err != nil {
 		return "", fmt.Errorf("stage agent copy: %w", err)
 	}
+	defer func() { _ = os.RemoveAll(tmp) }()
 	stagedHash, err := computeHash(tmp)
 	if err != nil {
 		return "", err
@@ -1079,14 +1131,8 @@ func provableIncompleteStaging(dir string) bool {
 	return err == nil && string(marker) == stagingMarkerContent
 }
 
-// repairScope removes only provably unpx-owned incomplete staging artifacts
-// and re-links broken agent links/junctions whose target is missing.
-func repairScope(lk *lock.File, storeDir string, global bool, out io.Writer) error {
-	upstreamOwned, err := upstreamOwnedNames(global)
-	if err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(storeDir)
+func cleanupIncompleteStaging(parent string, upstreamOwned map[string]bool, out io.Writer) error {
+	entries, err := os.ReadDir(parent)
 	if err != nil && !os.IsNotExist(err) {
 		return err
 	}
@@ -1094,7 +1140,7 @@ func repairScope(lk *lock.File, storeDir string, global bool, out io.Writer) err
 		if !e.IsDir() || !strings.HasPrefix(e.Name(), ".staging-") || upstreamOwned[e.Name()] {
 			continue
 		}
-		dir := filepath.Join(storeDir, e.Name())
+		dir := filepath.Join(parent, e.Name())
 		if !provableIncompleteStaging(dir) {
 			continue
 		}
@@ -1106,17 +1152,37 @@ func repairScope(lk *lock.File, storeDir string, global bool, out io.Writer) err
 			return fmt.Errorf("remove staging metadata for %s: %w", e.Name(), err)
 		}
 	}
+	return nil
+}
 
-	// Agent links: re-link when the link is broken and the store copy exists.
+// repairScope removes only provably unpx-owned incomplete staging artifacts
+// and re-links broken agent links/junctions whose target is missing.
+func repairScope(lk *lock.File, storeDir string, global bool, out io.Writer) error {
+	upstreamOwned, err := upstreamOwnedNames(global)
+	if err != nil {
+		return err
+	}
+	if err := cleanupIncompleteStaging(storeDir, upstreamOwned, out); err != nil {
+		return err
+	}
+
+	cleanedParents := map[string]bool{storeDir: true}
 	for name, entry := range lk.Skills {
 		storePath := filepath.Join(storeDir, name)
-		if _, err := os.Stat(filepath.Join(storePath, "SKILL.md")); err != nil {
-			continue // nothing to repair from; update handles the reinstall
-		}
+		_, storeErr := os.Stat(filepath.Join(storePath, "SKILL.md"))
 		for _, agent := range entry.Agents {
 			agentDir, err := agentSkillsDir(agent, global)
 			if err != nil {
 				continue
+			}
+			if !cleanedParents[agentDir] {
+				if err := cleanupIncompleteStaging(agentDir, upstreamOwned, out); err != nil {
+					return err
+				}
+				cleanedParents[agentDir] = true
+			}
+			if storeErr != nil {
+				continue // nothing to repair from; update handles the reinstall
 			}
 			target := filepath.Join(agentDir, name)
 			if _, err := os.Stat(target); err == nil {
