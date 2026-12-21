@@ -462,7 +462,10 @@ func (p *updateScopePlan) execute(out io.Writer, checkOnly bool) (int, int, erro
 
 func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, global bool, canonicalHash string) (map[string]*updateAgentCopy, error) {
 	copies := map[string]*updateAgentCopy{}
-	canonicalReal, _ := filepath.EvalSymlinks(filepath.Join(storeDir, name))
+	canonicalInfo, err := os.Stat(filepath.Join(storeDir, name))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat canonical content for %s: %w", name, err)
+	}
 	for _, agent := range entry.Agents {
 		agentDir, err := agentSkillsDir(agent, global)
 		if err != nil {
@@ -483,11 +486,11 @@ func inspectUpdateAgentCopies(name string, entry lock.Entry, storeDir string, gl
 		if info.Mode()&os.ModeSymlink != 0 {
 			continue
 		}
-		resolved, err := filepath.EvalSymlinks(path)
+		agentInfo, err := os.Stat(path)
 		if err != nil {
-			return nil, fmt.Errorf("resolve agent copy for %s@%s: %w", name, agent, err)
+			return nil, fmt.Errorf("stat agent copy for %s@%s: %w", name, agent, err)
 		}
-		if canonicalReal != "" && resolved == canonicalReal {
+		if canonicalInfo != nil && os.SameFile(canonicalInfo, agentInfo) {
 			continue
 		}
 		if !info.IsDir() {
@@ -980,12 +983,15 @@ func rehashUpdateAgentCopy(agentCopy *updateAgentCopy, storeDir, name string) (s
 	if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
 		return "", errors.New("agent copy is no longer an independent directory")
 	}
-	resolved, err := filepath.EvalSymlinks(agentCopy.path)
-	if err != nil {
-		return "", err
+	canonicalInfo, err := os.Stat(filepath.Join(storeDir, name))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return "", fmt.Errorf("stat canonical content: %w", err)
 	}
-	canonicalReal, _ := filepath.EvalSymlinks(filepath.Join(storeDir, name))
-	if canonicalReal != "" && resolved == canonicalReal {
+	agentInfo, err := os.Stat(agentCopy.path)
+	if err != nil {
+		return "", fmt.Errorf("stat agent copy: %w", err)
+	}
+	if canonicalInfo != nil && os.SameFile(canonicalInfo, agentInfo) {
 		return "", errors.New("agent copy is no longer independent of canonical content")
 	}
 	currentHash, err := computeHash(agentCopy.path)
